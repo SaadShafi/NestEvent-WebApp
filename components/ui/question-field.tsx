@@ -22,11 +22,14 @@ export function QuestionField({
   value,
   error,
   onChange,
+  onFile,
 }: {
   q: CheckoutQuestion;
   value?: string | string[];
   error?: string;
   onChange: (v: string | string[]) => void;
+  /** File questions: receives the picked file (e.g. to upload it); its name is shown once this resolves. */
+  onFile?: (file: File) => Promise<void> | void;
 }) {
   const label = q.required ? `${q.label} *` : q.label;
   if (q.type === "text") {
@@ -77,36 +80,60 @@ export function QuestionField({
       </Field>
     );
   }
-  return <FileField label={label} value={value as string | undefined} error={error} onChange={onChange} />;
+  return <FileField label={label} value={value as string | undefined} error={error} onChange={onChange} onFile={onFile} />;
 }
 
-function FileField({ label, value, error, onChange }: { label: string; value?: string; error?: string; onChange: (v: string) => void }) {
+function FileField({
+  label,
+  value,
+  error,
+  onChange,
+  onFile,
+}: {
+  label: string;
+  value?: string;
+  error?: string;
+  onChange: (v: string) => void;
+  onFile?: (file: File) => Promise<void> | void;
+}) {
   const ref = useRef<HTMLInputElement>(null);
   const [localError, setLocalError] = useState<string>();
+  const [uploading, setUploading] = useState(false);
   return (
     <Field label={label} error={localError ?? error} hint="PNG, JPG or PDF, up to 5 MB">
       <div className={cn("flex h-14 items-center gap-3 rounded-full bg-surface pl-2 pr-5", (localError || error) && "ring-1 ring-danger/60")}>
         <button
           type="button"
           onClick={() => ref.current?.click()}
+          disabled={uploading}
           className="inline-flex h-10 shrink-0 items-center gap-2 rounded-full bg-white px-5 text-sm font-semibold text-[#0d0d0d] transition hover:bg-white/90"
         >
           <IconUpload size={16} /> Choose File
         </button>
-        <span className={cn("min-w-0 flex-1 truncate text-sm", value ? "text-text" : "text-dim")}>{value || "No file chosen"}</span>
+        <span className={cn("min-w-0 flex-1 truncate text-sm", value && !uploading ? "text-text" : "text-dim")}>
+          {uploading ? "Uploading…" : value || "No file chosen"}
+        </span>
         <input
           ref={ref}
           type="file"
           accept={ACCEPT}
           className="sr-only"
-          onChange={(e) => {
+          onChange={async (e) => {
             const f = e.target.files?.[0];
             e.target.value = "";
             if (!f) return;
             if (!/\.(png|jpe?g|pdf)$/i.test(f.name)) return setLocalError("Only PNG, JPG or PDF files");
             if (f.size > MAX_FILE) return setLocalError("File is larger than 5 MB");
             setLocalError(undefined);
-            onChange(f.name);
+            if (!onFile) return onChange(f.name);
+            setUploading(true);
+            try {
+              await onFile(f);
+            } catch (err) {
+              setLocalError(err instanceof Error && err.message ? err.message : "Upload failed. Try again.");
+            } finally {
+              setUploading(false);
+            }
           }}
         />
       </div>

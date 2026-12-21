@@ -9,22 +9,24 @@ import { FlowPage } from "@/components/shell/flow-layout";
 import { DisplayTitle } from "@/components/ui/primitives";
 import { useToast } from "@/components/ui/toast";
 import { useDraft, WIZARD, wizardNav } from "../_lib/use-draft";
+import { normalizeGuestList } from "../_lib/sync";
 
 const ENABLED = [
   { value: "enabled", label: "Enabled" },
   { value: "disabled", label: "Disabled" },
 ];
+// values are the API enums (GuestListDto); labels are the Figma copy
 const ELIGIBILITY = [
-  { value: "Complete Public Profile + Profile Picture", label: "Complete Public Profile + Profile Picture" },
-  { value: "Anyone", label: "Anyone" },
+  { value: "complete_public_profile", label: "Complete Public Profile + Profile Picture" },
+  { value: "anyone", label: "Anyone" },
 ];
 const CAPTURE = [
-  { value: "Email + Phone", label: "Email + Phone" },
-  { value: "Email only", label: "Email only" },
+  { value: "email_and_phone", label: "Email + Phone" },
+  { value: "email_only", label: "Email only" },
 ];
 const CONSENT = [
-  { value: "Explicit Opt-In Required", label: "Explicit Opt-In Required" },
-  { value: "Implied", label: "Implied" },
+  { value: "explicit_opt_in", label: "Explicit Opt-In Required" },
+  { value: "implied", label: "Implied" },
 ];
 
 export default function GuestListPage() {
@@ -40,7 +42,7 @@ export default function GuestListPage() {
 function Form({ draft, patch }: { draft: DraftEvent; patch: (p: Partial<DraftEvent>) => void }) {
   const router = useRouter();
   const toast = useToast();
-  const g = draft.guestList;
+  const g = draft.guestList ? normalizeGuestList(draft.guestList) : undefined;
   const [enabled, setEnabled] = useState(g ? (g.enabled ? "enabled" : "disabled") : "enabled");
   const [capacity, setCapacity] = useState(g?.capacity ?? 75);
   const [eligibility, setEligibility] = useState(g?.eligibility ?? ELIGIBILITY[0].value);

@@ -1,14 +1,15 @@
 "use client";
 
 import { useRouter } from "next/navigation";
-import { useNest } from "@/lib/store";
+import { useState } from "react";
+import { logout } from "@/lib/api/session";
 import { Button } from "@/components/ui/button";
 import { Modal } from "@/components/ui/primitives";
 
 /** Figma "Logout": "Are you sure you want to log out?" → Cancel / Yes Logout. */
 export function LogoutModal({ open, onClose }: { open: boolean; onClose: () => void }) {
   const router = useRouter();
-  const signOut = useNest((s) => s.signOut);
+  const [busy, setBusy] = useState(false);
   return (
     <Modal open={open} onClose={onClose} hideClose className="max-w-[420px] text-center">
       <div className="flex flex-col items-center gap-3 pt-2">
@@ -20,9 +21,13 @@ export function LogoutModal({ open, onClose }: { open: boolean; onClose: () => v
           </Button>
           <Button
             variant="white"
-            onClick={() => {
+            loading={busy}
+            onClick={async () => {
+              setBusy(true);
+              // revokes the refresh token on the server, then clears the local session
+              await logout();
+              setBusy(false);
               onClose();
-              signOut();
               router.push("/auth/role");
             }}
           >

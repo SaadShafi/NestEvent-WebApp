@@ -5,6 +5,8 @@ import { useState, type FormEvent } from "react";
 import { Button } from "@/components/ui/button";
 import { Field, PhoneInput } from "@/components/ui/form";
 import { useToast } from "@/components/ui/toast";
+import { api, errorMessage } from "@/lib/api";
+import { devCodeOf, resetToken, retryAfter, toE164 } from "../_components/auth-flow";
 import { CenteredAuthCard } from "../_components/centered-card";
 
 /** Forgot Password (Figma): the reset code is sent to the registered phone number. */
@@ -14,16 +16,31 @@ export default function ForgotPasswordPage() {
   const [dial, setDial] = useState("+1");
   const [phone, setPhone] = useState("");
   const [error, setError] = useState<string>();
+  const [busy, setBusy] = useState(false);
 
-  const submit = (e: FormEvent) => {
+  const submit = async (e: FormEvent) => {
     e.preventDefault();
     const digits = phone.replace(/\D/g, "");
     if (!digits) return setError("Phone number is required");
     if (digits.length < 7 || digits.length > 15) return setError("Enter a valid phone number");
     setError(undefined);
-    const full = `${dial} ${phone.trim()}`;
-    toast(`Verification code sent to ${full}`, "success");
-    router.push(`/auth/verify?phone=${encodeURIComponent(full)}`);
+    const full = toE164(dial, phone);
+    setBusy(true);
+    try {
+      // Same response whether or not an account (with this verified phone) exists.
+      const res = await api.auth.forgotPassword({ phone: full });
+      resetToken.clear();
+      toast(`Verification code sent to ${dial} ${phone.trim()}`, "success");
+      const dev = devCodeOf(res);
+      if (dev) toast(`Development code: ${dev}`, "info");
+      router.push(`/auth/verify?flow=reset&phone=${encodeURIComponent(full)}`);
+    } catch (err) {
+      const wait = retryAfter(err);
+      if (wait) setError(`Please wait ${wait}s before requesting another code`);
+      else toast(errorMessage(err), "error");
+    } finally {
+      setBusy(false);
+    }
   };
 
   return (
@@ -45,7 +62,7 @@ export default function ForgotPasswordPage() {
             className="h-11! border-white/20! bg-white/10!"
           />
         </Field>
-        <Button type="submit" variant="white" block className="h-11! text-[13px]!">
+        <Button type="submit" variant="white" block loading={busy} className="h-11! text-[13px]!">
           Continue
         </Button>
       </form>

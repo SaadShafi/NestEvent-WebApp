@@ -2,8 +2,8 @@
 
 import Image from "next/image";
 import Link from "next/link";
-import { useMemo } from "react";
-import { Avatar, Stars } from "@/components/ui/primitives";
+import { useEffect, useMemo, useState } from "react";
+import { Avatar, EmptyState, Spinner, Stars } from "@/components/ui/primitives";
 import { useToast } from "@/components/ui/toast";
 import {
   IconEdit,
@@ -16,20 +16,44 @@ import {
   IconX,
   IconYoutube,
 } from "@/components/ui/icons";
-import { PEOPLE, compact } from "@/lib/data";
+import { api } from "@/lib/api";
+import { postFromApi } from "@/lib/api/mappers";
+import { setMe } from "@/lib/api/session";
+import { compact } from "@/lib/data";
 import { useNest } from "@/lib/store";
+import type { Post } from "@/lib/types";
 import { copyText } from "@/lib/utils";
 
 export default function AccountPage() {
   const user = useNest((s) => s.user);
-  const posts = useNest((s) => s.posts);
   const toast = useToast();
+  const userId = user?.id;
+  const [posts, setPosts] = useState<Post[] | null>(null);
 
-  const gallery = useMemo(() => {
-    const mine = posts.filter((p) => p.authorId === user?.id).flatMap((p) => p.media.map((m) => ({ url: m.url, type: m.type, postId: p.id })));
-    const fallback = (PEOPLE[0].gallery ?? []).map((url) => ({ url, type: "image" as const, postId: undefined as string | undefined }));
-    return [...mine, ...fallback].slice(0, 9);
-  }, [posts, user?.id]);
+  // fresh profile stats + the user's own posts for the gallery
+  useEffect(() => {
+    if (!userId) return;
+    let cancelled = false;
+    api.users
+      .me()
+      .then((me) => !cancelled && setMe(me))
+      .catch(() => {});
+    api.social
+      .userPosts(userId, { page: 1, limit: 9 })
+      .then((r) => !cancelled && setPosts(r.data.map(postFromApi)))
+      .catch(() => !cancelled && setPosts([]));
+    return () => {
+      cancelled = true;
+    };
+  }, [userId]);
+
+  const gallery = useMemo(
+    () =>
+      (posts ?? [])
+        .flatMap((p) => p.media.slice(0, 1).map((m) => ({ url: m.url, type: m.type, postId: p.id, views: p.likes })))
+        .slice(0, 9),
+    [posts],
+  );
 
   if (!user) return null;
 
@@ -130,6 +154,16 @@ export default function AccountPage() {
       </div>
 
       {/* gallery */}
+      {posts === null && (
+        <div className="grid place-items-center py-16">
+          <Spinner />
+        </div>
+      )}
+      {posts !== null && gallery.length === 0 && (
+        <div className="mt-6 pb-10">
+          <EmptyState title="No posts yet" sub="Photos and videos you post will show up here." />
+        </div>
+      )}
       <div className="mt-6 grid grid-cols-2 gap-4 pb-10 sm:grid-cols-3">
         {gallery.map((g, i) => {
           const inner = (
@@ -140,7 +174,7 @@ export default function AccountPage() {
                 <Image src={g.url} alt="" fill sizes="320px" className="object-cover transition duration-300 group-hover:scale-105" unoptimized={g.url.startsWith("/uploads")} />
               )}
               <span className="absolute bottom-4 left-4 inline-flex items-center gap-1.5 text-[17px] font-medium text-white drop-shadow">
-                <IconPlay size={20} /> 5k
+                <IconPlay size={20} /> {compact(g.views)}
               </span>
             </>
           );

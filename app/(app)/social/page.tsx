@@ -2,11 +2,17 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { PillTabs } from "@/components/ui/form";
-import { PageTitle, EmptyState } from "@/components/ui/primitives";
+import { PageTitle, EmptyState, Spinner } from "@/components/ui/primitives";
+import { Button } from "@/components/ui/button";
+import { useToast } from "@/components/ui/toast";
+import { api, errorMessage } from "@/lib/api";
 import { useNest } from "@/lib/store";
 import type { Post } from "@/lib/types";
 import { ReportModal } from "./_components/report-modal";
 import { Reel } from "./_components/reel";
+import { ingestPosts } from "./_components/social-api";
+
+const PAGE_SIZE = 10;
 
 type Tab = "following" | "foryou";
 
@@ -18,20 +24,84 @@ type Tab = "following" | "foryou";
 export default function SocialPage() {
   const [tab, setTab] = useState<Tab>("following");
   const posts = useNest((s) => s.posts);
-  const following = useNest((s) => s.following);
-  const user = useNest((s) => s.user);
+  const userId = useNest((s) => s.user?.id);
   const [report, setReport] = useState<Post | null>(null);
   const [active, setActive] = useState(0);
   const [muted, setMuted] = useState(true);
   const scrollerRef = useRef<HTMLDivElement>(null);
 
-  const feed = useMemo(() => {
-    if (tab === "foryou") return posts;
-    const mine = posts.filter((p) => following.includes(p.authorId) || p.authorId === user?.id);
-    return mine.length ? mine : posts;
-  }, [tab, posts, following, user?.id]);
+  // GET /posts/feed?tab= (cursor). The page keeps the ids in feed order; the posts live in the store
+  // so likes / saves / edits made anywhere show up here.
+  const [ids, setIds] = useState<string[]>([]);
+  const [cursor, setCursor] = useState<string | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+  const gen = useRef(0);
+  const more = useRef<{ tab: Tab; cursor: string | null; busy: boolean }>({ tab, cursor: null, busy: false });
+  const toast = useToast();
 
-  // Track which reel is in view.
+  /** First page of a tab (state is reset by the caller before). */
+  const load = useCallback((which: Tab) => {
+    const g = ++gen.current;
+    more.current = { tab: which, cursor: null, busy: true };
+    return api.social
+      .feed({ tab: which, limit: PAGE_SIZE })
+      .then((res) => {
+        if (g !== gen.current) return;
+        const next = res.pagination?.nextCursor ?? null;
+        more.current = { tab: which, cursor: next, busy: false };
+        setIds(ingestPosts(res.data).map((p) => p.id));
+        setCursor(next);
+        setError(null);
+        setLoading(false);
+      })
+      .catch((e) => {
+        if (g !== gen.current) return;
+        more.current.busy = false;
+        setIds([]);
+        setCursor(null);
+        setError(errorMessage(e));
+        setLoading(false);
+      });
+  }, []);
+
+  /** Next page (cursor), when the viewer gets near the end. */
+  const loadMore = useCallback(async () => {
+    const m = more.current;
+    if (!m.cursor || m.busy) return;
+    m.busy = true;
+    const g = gen.current;
+    try {
+      const res = await api.social.feed({ tab: m.tab, cursor: m.cursor, limit: PAGE_SIZE });
+      if (g !== gen.current) return;
+      const next = res.pagination?.nextCursor ?? null;
+      const got = ingestPosts(res.data).map((p) => p.id);
+      m.cursor = next;
+      setIds((prev) => [...prev, ...got.filter((id) => !prev.includes(id))]);
+      setCursor(next);
+    } catch (e) {
+      if (g === gen.current) toast(errorMessage(e), "error");
+    } finally {
+      m.busy = false;
+    }
+  }, [toast]);
+
+  useEffect(() => {
+    void load(tab);
+  }, [tab, userId, load]);
+
+  const reload = () => {
+    setLoading(true);
+    setError(null);
+    void load(tab);
+  };
+
+  const feed = useMemo(() => {
+    const byId = new Map(posts.map((p) => [p.id, p]));
+    return ids.map((id) => byId.get(id)).filter((p): p is Post => !!p);
+  }, [ids, posts]);
+
+  // Track which reel is in view (and fetch the next page near the end).
   useEffect(() => {
     const root = scrollerRef.current;
     if (!root) return;
@@ -40,7 +110,9 @@ export default function SocialPage() {
       (entries) => {
         for (const e of entries) {
           if (e.isIntersecting && e.intersectionRatio >= 0.6) {
-            setActive(Number((e.target as HTMLElement).dataset.reel));
+            const i = Number((e.target as HTMLElement).dataset.reel);
+            setActive(i);
+            if (i >= items.length - 3) void loadMore();
           }
         }
       },
@@ -48,7 +120,7 @@ export default function SocialPage() {
     );
     items.forEach((el) => io.observe(el));
     return () => io.disconnect();
-  }, [feed]);
+  }, [feed, loadMore]);
 
   // Reset to the first reel whenever the feed changes (tab switch).
   useEffect(() => {
@@ -98,16 +170,33 @@ export default function SocialPage() {
             ]}
             value={tab}
             onChange={(v) => {
+              if (v === tab) return;
               setTab(v);
               setActive(0);
+              setIds([]);
+              setCursor(null);
+              setError(null);
+              setLoading(true);
             }}
           />
         </div>
       </div>
 
-      {feed.length === 0 ? (
+      {feed.length === 0 && loading ? (
+        <div className="mt-16 grid place-items-center">
+          <Spinner />
+        </div>
+      ) : feed.length === 0 && error ? (
         <div className="mt-8">
-          <EmptyState title="No posts yet" sub="Follow people to see their posts here." />
+          <EmptyState title="Couldn't load posts" sub={error} action={<Button onClick={reload}>Try again</Button>} />
+        </div>
+      ) : feed.length === 0 ? (
+        <div className="mt-8">
+          <EmptyState
+            title="No posts yet"
+            sub={tab === "following" ? "Follow people to see their posts here." : "Be the first to share a moment."}
+            action={<Button href="/social/create-post">Create Post</Button>}
+          />
         </div>
       ) : (
         <div className="relative mx-auto mt-6 flex w-full max-w-[560px] items-stretch justify-center gap-4">
@@ -127,6 +216,11 @@ export default function SocialPage() {
                 onReport={() => setReport(p)}
               />
             ))}
+            {cursor && (
+              <div className="grid h-24 place-items-center">
+                <Spinner />
+              </div>
+            )}
           </div>
         </div>
       )}

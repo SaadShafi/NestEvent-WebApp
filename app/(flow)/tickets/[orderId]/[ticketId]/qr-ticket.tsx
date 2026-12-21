@@ -1,15 +1,19 @@
 "use client";
 
 import Image from "next/image";
+import { useEffect, useState } from "react";
+import { api, errorMessage, fromCents } from "@/lib/api";
 import { money } from "@/lib/data";
 import { useNest } from "@/lib/store";
-import { formatValidity, ticketValidity } from "@/lib/ticket-validity";
+import { formatValidity, issuedTicketValidity } from "@/lib/ticket-validity";
+import type { OrderTicket } from "@/lib/types";
 import { cn } from "@/lib/utils";
 import { FlowPage } from "@/components/shell/flow-layout";
 import { Button } from "@/components/ui/button";
 import { IconVerified } from "@/components/ui/icons";
-import { EmptyState } from "@/components/ui/primitives";
+import { EmptyState, Spinner } from "@/components/ui/primitives";
 import { QrActions, QrCanvas } from "@/components/ui/qr-code";
+import { loadOrder } from "../order-tickets";
 
 function shortCountry(c?: string) {
   if (!c) return "";
@@ -20,24 +24,69 @@ function shortCountry(c?: string) {
 export function QrTicket({ orderId, ticketId }: { orderId: string; ticketId: string }) {
   const order = useNest((s) => s.orders.find((o) => o.id === orderId));
   const event = useNest((s) => (order ? s.events.find((e) => e.id === order.eventId) : undefined));
-  const ticket = order?.tickets.find((t) => t.id === ticketId);
-  const refunded = useNest((s) => s.refundRequests.some((r) => r.orderId === orderId && r.status === "refunded"));
+  const [state, setState] = useState<{ done: boolean; error?: string; fallback?: OrderTicket }>({ done: false });
+  const ticket = order?.tickets.find((t) => t.id === ticketId) ?? state.fallback;
+
+  // fresh order (tickets + signed QR payloads); GET /tickets/:id when the ticket isn't on it (e.g. transferred in)
+  useEffect(() => {
+    let off = false;
+    (async () => {
+      try {
+        const dto = await loadOrder(orderId);
+        let fallback: OrderTicket | undefined;
+        if (!dto.tickets?.some((t) => t.id === ticketId)) {
+          const t = await api.tickets.get(ticketId);
+          fallback = {
+            id: t.id,
+            ticketTypeId: t.ticketTypeId,
+            ticketTypeName: t.ticketTypeName,
+            qty: 1,
+            unitPrice: fromCents(t.price),
+            code: t.code,
+            qrPayload: t.qrPayload,
+            status: t.status,
+            holderName: t.holderName,
+            validity: t.validity as OrderTicket["validity"],
+            scannedAt: t.scannedAt,
+          };
+        }
+        if (!off) setState({ done: true, fallback });
+      } catch (e) {
+        if (!off) setState({ done: true, error: errorMessage(e) });
+      }
+    })();
+    return () => {
+      off = true;
+    };
+  }, [orderId, ticketId]);
 
   if (!order || !event || !ticket) {
     return (
       <FlowPage title="Ticket" backHref="/tickets" width="sm" stacked>
-        <EmptyState title="Ticket not found" action={<Button href="/tickets">My Tickets</Button>} />
+        {!state.done ? (
+          <div className="grid place-items-center py-24">
+            <Spinner />
+          </div>
+        ) : (
+          <EmptyState title="Ticket not found" sub={state.error} action={<Button href="/tickets">My Tickets</Button>} />
+        )}
       </FlowPage>
     );
   }
+
+  // the signed QR payload (NEST2|…) is what the door scanner reads; the short code is for humans
+  const qrValue = ticket.qrPayload || ticket.code;
+  const refunded = ticket.status === "refunded" || order.status === "refunded";
+  const cancelled = ticket.status === "cancelled" || ticket.status === "void";
+  const used = ticket.status === "used";
 
   const place = [event.venue, [event.location.city, shortCountry(event.location.country)].filter(Boolean).join(", ")]
     .filter(Boolean)
     .join(", in ");
   const cost = ticket.qty * ticket.unitPrice;
-  // Organizer Ticket Validity rules (Figma "My Ticket" Valid / Expired)
-  const validity = refunded ? null : ticketValidity(event, ticket.ticketTypeId, order.createdAt);
-  const dateOnly = validity?.rule.type === "date";
+  // Organizer Ticket Validity rules, evaluated by the API (Figma "My Ticket" Valid / Expired)
+  const validity = refunded || cancelled ? null : issuedTicketValidity(ticket.validity);
+  const dateOnly = !!validity?.dateOnly;
 
   return (
     <FlowPage title="Ticket" backHref={`/tickets/${order.id}`} width="sm" stacked>
@@ -69,7 +118,7 @@ export function QrTicket({ orderId, ticketId }: { orderId: string; ticketId: str
           <p className="mt-7 text-center text-[12px] text-dim">Scan this QR Code</p>
           <div className="mx-2 mt-2 border-t border-dashed border-[#3a3a3a]" />
           <div className="mt-4 flex flex-col items-center gap-2">
-            <QrCanvas value={ticket.code} size={150} />
+            <QrCanvas value={qrValue} size={150} />
             <p className="font-mono text-[11px] tracking-wider text-dim">{ticket.code}</p>
           </div>
         </div>
@@ -106,10 +155,19 @@ export function QrTicket({ orderId, ticketId }: { orderId: string; ticketId: str
         {refunded && (
           <p className="rounded-[20px] bg-[#2a1616] px-5 py-4 text-sm text-danger">This order was refunded and the ticket is no longer valid for entry.</p>
         )}
+        {cancelled && !refunded && (
+          <p className="rounded-[20px] bg-[#2a1616] px-5 py-4 text-sm text-danger">This ticket was cancelled and is no longer valid for entry.</p>
+        )}
+        {used && (
+          <p className="rounded-[20px] bg-surface-2 px-5 py-4 text-sm text-muted">
+            This ticket was scanned at the door
+            {ticket.scannedAt ? ` on ${new Date(ticket.scannedAt).toLocaleString("en-US", { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" })}` : ""}.
+          </p>
+        )}
 
         <div className="mt-6">
           <QrActions
-            value={ticket.code}
+            value={qrValue}
             title={event.title}
             subtitle={`${ticket.qty} × ${ticket.ticketTypeName} · ${event.venue}`}
             fileName={`nest-ticket-${ticket.code}.png`}

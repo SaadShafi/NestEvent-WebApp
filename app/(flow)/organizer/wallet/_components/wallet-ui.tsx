@@ -1,24 +1,25 @@
 "use client";
 
-import Link from "next/link";
-import { useState, type ReactNode, type SVGProps } from "react";
+import { usePathname, useRouter, useSearchParams } from "next/navigation";
+import { useEffect, useRef, useState, type ReactNode, type SVGProps } from "react";
+import { api, errorMessage, fromCents, isApiError, newIdempotencyKey, toCents } from "@/lib/api";
+import type { WalletDto } from "@/lib/api/types";
 import { money } from "@/lib/data";
 import { cn } from "@/lib/utils";
 import {
-  maskAccount,
   parseMoney,
   sanitizeAmount,
   signedAmount,
   transactionTime,
-  useWallet,
-  type BankAccount,
+  useActiveOrg,
+  withdrawReasons,
   type CardBrand,
   type WalletTransaction,
 } from "@/lib/wallet-store";
 import { Button } from "@/components/ui/button";
 import { Field, Input } from "@/components/ui/form";
 import { IconCalendar, IconCheckCircle, IconMastercard } from "@/components/ui/icons";
-import { Avatar, Modal } from "@/components/ui/primitives";
+import { Avatar, EmptyState, Modal, Spinner } from "@/components/ui/primitives";
 import { useToast } from "@/components/ui/toast";
 
 /* ------------------------------------------------------------------ */
@@ -86,15 +87,126 @@ export function BrandIcon({ brand, size = 22 }: { brand: CardBrand; size?: numbe
   return <span className="grid place-items-center text-text">{glyph[brand]}</span>;
 }
 
+
+export interface PayMethod {
+  id: string;
+  brand: CardBrand;
+  label: string;
+  fee?: string;
+}
+
+/** Methods the Stripe Payment Element offers (GET /payments/config: paymentMethods + wallets). */
+export const PAY_METHODS: Record<string, PayMethod> = {
+  card: { id: "card", brand: "mastercard", label: "Debit/Credit Card" },
+  apple_pay: { id: "apple_pay", brand: "applepay", label: "Apple Pay", fee: "No Fee" },
+  google_pay: { id: "google_pay", brand: "googlepay", label: "Google Pay", fee: "No Fee" },
+};
+
 /* ------------------------------------------------------------------ */
-/* Hydration gate: wallet state lives in localStorage */
+/* Gate: store hydrated + an active organization */
 /* ------------------------------------------------------------------ */
 
 export function WalletReady({ children }: { children: ReactNode }) {
   // `hydrated` is false in the server snapshot, so SSR and the first client render agree.
-  const hydrated = useWallet((s) => s.hydrated);
-  if (!hydrated) return <p className="py-10 text-center text-dim">Loading…</p>;
+  const { hydrated, orgId } = useActiveOrg();
+  if (!hydrated) return <WalletLoading />;
+  if (!orgId) {
+    return (
+      <EmptyState
+        title="No organization yet"
+        sub="Create an organization to receive ticket earnings and withdraw them."
+        action={<Button href="/organizer/organization/new">Create Organization</Button>}
+      />
+    );
+  }
   return <>{children}</>;
+}
+
+export function WalletLoading() {
+  return (
+    <div className="grid place-items-center py-10">
+      <Spinner />
+    </div>
+  );
+}
+
+/* ------------------------------------------------------------------ */
+/* Stripe Express payout account */
+/* ------------------------------------------------------------------ */
+
+const payoutError = (e: unknown) =>
+  isApiError(e, "PAYMENTS_UNAVAILABLE") ? "Stripe payouts aren't available right now. Please try again later." : errorMessage(e);
+
+/** POST /organizations/:orgId/stripe/onboarding-link → Stripe-hosted onboarding (comes back to the wallet). */
+export async function openPayoutOnboarding(orgId: string) {
+  const { url } = await api.organizations.stripeOnboardingLink(orgId);
+  window.location.href = url;
+}
+
+/** POST /organizations/:orgId/stripe/dashboard-link → Stripe Express dashboard (bank details, payouts). */
+export async function openPayoutDashboard(orgId: string) {
+  const { url } = await api.organizations.stripeDashboardLink(orgId);
+  window.location.href = url;
+}
+
+/** Connect payouts / Manage bank account button pair state. */
+export function usePayoutActions(orgId: string | null) {
+  const toast = useToast();
+  const [busy, setBusy] = useState<"connect" | "manage" | null>(null);
+  const run = async (kind: "connect" | "manage") => {
+    if (!orgId) return;
+    setBusy(kind);
+    try {
+      await (kind === "connect" ? openPayoutOnboarding(orgId) : openPayoutDashboard(orgId));
+    } catch (e) {
+      toast(payoutError(e), "error");
+      setBusy(null);
+    }
+  };
+  return { busy, connect: () => run("connect"), manage: () => run("manage") };
+}
+
+/**
+ * Back from Stripe onboarding (`?stripe=return` / `?stripe=refresh`): sync the account with
+ * GET /stripe/status?refresh=true, then drop the query and reload the screen's data.
+ * Callers must sit inside <Suspense> (useSearchParams).
+ */
+export function useStripeReturn(orgId: string | null, onSynced: () => void) {
+  const params = useSearchParams();
+  const router = useRouter();
+  const pathname = usePathname();
+  const toast = useToast();
+  const flag = params.get("stripe");
+  const done = useRef(false);
+  const cb = useRef(onSynced);
+  useEffect(() => {
+    cb.current = onSynced;
+  });
+  useEffect(() => {
+    if (!orgId || !flag || done.current) return;
+    done.current = true;
+    api.organizations
+      .stripeStatus(orgId, true)
+      .then((s) => {
+        if (s.payoutsEnabled) toast("Payout account connected", "success");
+        else if (flag === "refresh") toast("The Stripe link expired. Continue setup to finish connecting payouts.", "info");
+        else toast("Stripe still needs a few details before payouts are enabled", "info");
+      })
+      .catch((e) => toast(payoutError(e), "error"))
+      .finally(() => {
+        cb.current();
+        router.replace(pathname);
+      });
+  }, [orgId, flag, toast, router, pathname]);
+}
+
+/** Text for the payout account row. */
+export function payoutStatusText(w: WalletDto | null) {
+  const p = w?.payoutAccount;
+  if (!p?.connected) return "Connect a payout account";
+  if (p.payoutsEnabled) return "Payouts enabled · Bank details on Stripe";
+  if (p.detailsSubmitted) return "Stripe is reviewing your details";
+  return "Finish setting up payouts on Stripe";
 }
 
 /* ------------------------------------------------------------------ */
@@ -107,8 +219,49 @@ export const TX_TABS: { value: TxTab; label: string }[] = [
   { value: "pending", label: "Pending" },
 ];
 
+/** Reasons Withdraw is disabled (wallet.withdrawal.reasons). */
+export function WithdrawBlockers({ wallet, className }: { wallet: WalletDto | null; className?: string }) {
+  if (!wallet || wallet.withdrawal.canWithdraw) return null;
+  const reasons = withdrawReasons(wallet);
+  if (!reasons.length) return null;
+  return (
+    <ul className={cn("flex flex-col gap-1 text-xs text-muted", className)}>
+      {reasons.map((r) => (
+        <li key={r}>{r}</li>
+      ))}
+    </ul>
+  );
+}
+
+/** Cancel a pending withdrawal request (owner) — POST /withdrawals/:id/cancel. */
+export function CancelWithdrawalButton({ id, onDone }: { id: string; onDone: () => void }) {
+  const toast = useToast();
+  const [busy, setBusy] = useState(false);
+  return (
+    <button
+      type="button"
+      disabled={busy}
+      onClick={async () => {
+        setBusy(true);
+        try {
+          await api.withdrawals.cancel(id);
+          toast("Withdrawal cancelled. The funds are back in your available balance.", "success");
+          onDone();
+        } catch (e) {
+          toast(errorMessage(e), "error");
+        } finally {
+          setBusy(false);
+        }
+      }}
+      className="mt-1 text-[11px] font-medium text-danger hover:underline disabled:opacity-50"
+    >
+      {busy ? "Cancelling…" : "Cancel"}
+    </button>
+  );
+}
+
 /** Avatar + name/role on the left, signed amount + time on the right. */
-export function TransactionRow({ tx }: { tx: WalletTransaction }) {
+export function TransactionRow({ tx, action }: { tx: WalletTransaction; action?: ReactNode }) {
   const positive = tx.amount >= 0;
   return (
     <div className="flex items-center gap-3 rounded-[22px] px-2 py-3 transition hover:bg-surface-2 sm:gap-4 sm:px-3">
@@ -124,8 +277,11 @@ export function TransactionRow({ tx }: { tx: WalletTransaction }) {
         <p className="truncate text-xs text-dim">{tx.role}</p>
       </div>
       <div className="shrink-0 text-right">
-        <p className={cn("text-[15px] font-semibold sm:text-base", positive ? "text-success" : "text-danger")}>{signedAmount(tx.amount)}</p>
+        <p className={cn("text-[15px] font-semibold sm:text-base", tx.muted ? "text-dim line-through" : positive ? "text-success" : "text-danger")}>
+          {signedAmount(tx.amount)}
+        </p>
         <p className="text-[11px] text-dim sm:text-xs">{transactionTime(tx.at)}</p>
+        {action}
       </div>
     </div>
   );
@@ -171,8 +327,20 @@ export function DatePill({ value, onChange }: { value: Date; onChange: (d: Date)
 type WithdrawStep = "amount" | "confirm" | "done";
 const WITHDRAW_TITLE: Record<WithdrawStep, string> = { amount: "Withdraw", confirm: "Confirm Withdrawal", done: "" };
 
-/** Figma Withdraw Amount → Confirm Withdrawal → Withdrawal Requested. */
-export function WithdrawModal({ open, onClose }: { open: boolean; onClose: () => void }) {
+/** Figma Withdraw Amount → Confirm Withdrawal → Withdrawal Requested (POST /organizations/:orgId/withdrawals). */
+export function WithdrawModal({
+  open,
+  onClose,
+  orgId,
+  wallet,
+  onDone,
+}: {
+  open: boolean;
+  onClose: () => void;
+  orgId: string;
+  wallet: WalletDto | null;
+  onDone?: () => void;
+}) {
   const [step, setStep] = useState<WithdrawStep>("amount");
   const close = () => {
     onClose();
@@ -181,61 +349,98 @@ export function WithdrawModal({ open, onClose }: { open: boolean; onClose: () =>
   return (
     <Modal open={open} onClose={close} title={WITHDRAW_TITLE[step] || undefined} hideClose={step === "done"}>
       {/* Remount per open so the form resets each time. */}
-      {open && <WithdrawFlow step={step} setStep={setStep} onClose={close} />}
+      {open && wallet && <WithdrawFlow step={step} setStep={setStep} onClose={close} orgId={orgId} wallet={wallet} onDone={onDone} />}
     </Modal>
   );
 }
 
-function BankChoice({ bank, active, onClick }: { bank: BankAccount; active: boolean; onClick?: () => void }) {
-  const inner = (
-    <>
+function PayoutChoice({ wallet, active, manage }: { wallet: WalletDto; active: boolean; manage?: () => void }) {
+  return (
+    <div className={cn("flex w-full items-center gap-3 rounded-[20px] border bg-surface-2 px-4 py-3 text-left transition", active ? "border-accent" : "border-transparent")}>
       <span className="grid h-11 w-11 shrink-0 place-items-center rounded-full bg-[#2a1a0c] text-accent">
         <IconBank size={20} />
       </span>
       <span className="flex min-w-0 flex-1 flex-col">
-        <span className="truncate text-[15px] font-semibold text-text">{bank.bankName ?? bank.holder}</span>
-        <span className="truncate text-xs text-muted">
-          {bank.holder} · {maskAccount(bank.number)}
-        </span>
+        <span className="truncate text-[15px] font-semibold text-text">Stripe payout account</span>
+        <span className="truncate text-xs text-muted">{payoutStatusText(wallet)}</span>
       </span>
-      {onClick && (
-        <span className={cn("grid h-5 w-5 shrink-0 place-items-center rounded-full border-2", active ? "border-accent" : "border-dim")}>
-          {active && <span className="h-2.5 w-2.5 rounded-full bg-accent" />}
-        </span>
+      {manage && (
+        <button type="button" onClick={manage} className="shrink-0 text-xs font-medium text-accent hover:underline">
+          Manage
+        </button>
       )}
-    </>
-  );
-  const cls = cn("flex w-full items-center gap-3 rounded-[20px] border bg-surface-2 px-4 py-3 text-left transition", active ? "border-accent" : "border-transparent");
-  return onClick ? (
-    <button type="button" role="radio" aria-checked={active} onClick={onClick} className={cn(cls, "hover:bg-surface-3")}>
-      {inner}
-    </button>
-  ) : (
-    <div className={cls}>{inner}</div>
+    </div>
   );
 }
 
-function WithdrawFlow({ step, setStep, onClose }: { step: WithdrawStep; setStep: (s: WithdrawStep) => void; onClose: () => void }) {
+function WithdrawFlow({
+  step,
+  setStep,
+  onClose,
+  orgId,
+  wallet,
+  onDone,
+}: {
+  step: WithdrawStep;
+  setStep: (s: WithdrawStep) => void;
+  onClose: () => void;
+  orgId: string;
+  wallet: WalletDto;
+  onDone?: () => void;
+}) {
   const toast = useToast();
-  const balance = useWallet((s) => s.balance);
-  const bankAccounts = useWallet((s) => s.bankAccounts);
-  const withdraw = useWallet((s) => s.withdraw);
-
+  const payout = usePayoutActions(orgId);
+  const max = fromCents(wallet.withdrawal.maxAmount);
+  const min = fromCents(wallet.withdrawal.minimum || wallet.minimumWithdrawal);
   const [amount, setAmount] = useState("");
-  const [bankId, setBankId] = useState(() => bankAccounts.find((b) => b.isDefault)?.id ?? bankAccounts[0]?.id ?? "");
   const [errors, setErrors] = useState<{ amount?: string; bank?: string }>({});
+  const [busy, setBusy] = useState(false);
+  // one key per request so a retried Confirm never creates two withdrawals
+  const [key] = useState(newIdempotencyKey);
   const value = parseMoney(amount);
-  const bank = bankAccounts.find((b) => b.id === bankId);
 
   const next = () => {
     const errs: typeof errors = {};
     if (value <= 0) errs.amount = "Enter an amount to withdraw";
-    else if (value > balance) errs.amount = `Amount exceeds your balance of ${money(balance)}`;
-    if (!bank) errs.bank = "Select a bank account";
+    else if (value < min) errs.amount = `The minimum withdrawal is ${money(min)}`;
+    else if (value > max) errs.amount = `Amount exceeds your withdrawable balance of ${money(max)}`;
+    if (!wallet.payoutAccount.payoutsEnabled) errs.bank = "Connect your payout account first";
     setErrors(errs);
     if (Object.keys(errs).length) return;
     setStep("confirm");
   };
+
+  const confirm = async () => {
+    setBusy(true);
+    try {
+      await api.withdrawals.create(orgId, toCents(value), key);
+      toast(`Withdrawal of ${money(value)} requested`, "success");
+      setStep("done");
+      onDone?.();
+    } catch (e) {
+      toast(errorMessage(e), "error");
+      setStep("amount");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  if (!wallet.withdrawal.canWithdraw) {
+    return (
+      <div className="flex flex-col gap-5">
+        <div className="rounded-[22px] bg-surface-2 px-5 py-4">
+          <p className="text-xs text-dim">Withdrawable balance</p>
+          <p className="font-display text-[28px] font-bold text-accent">{money(fromCents(wallet.withdrawable))}</p>
+        </div>
+        <WithdrawBlockers wallet={wallet} className="text-sm" />
+        {wallet.withdrawal.reasons.includes("PAYOUT_ACCOUNT_NOT_READY") && (
+          <Button variant="white" size="lg" block loading={payout.busy === "connect"} onClick={payout.connect}>
+            Connect payouts
+          </Button>
+        )}
+      </div>
+    );
+  }
 
   if (step === "done") {
     return (
@@ -254,25 +459,18 @@ function WithdrawFlow({ step, setStep, onClose }: { step: WithdrawStep; setStep:
     );
   }
 
-  if (step === "confirm" && bank) {
+  if (step === "confirm") {
     return (
       <div className="flex flex-col gap-5">
         <p className="-mt-2 text-sm text-muted">
           <span className="font-semibold text-text">{money(value)}</span> will be sent to this bank account.
         </p>
-        <BankChoice bank={bank} active />
+        <PayoutChoice wallet={wallet} active />
         <div className="grid grid-cols-2 gap-3">
-          <Button variant="outline" onClick={() => setStep("amount")}>
+          <Button variant="outline" onClick={() => setStep("amount")} disabled={busy}>
             Cancel
           </Button>
-          <Button
-            variant="white"
-            onClick={() => {
-              withdraw(value, bank.id);
-              toast(`Withdrawal of ${money(value)} requested`, "success");
-              setStep("done");
-            }}
-          >
+          <Button variant="white" onClick={confirm} loading={busy}>
             Confirm
           </Button>
         </div>
@@ -290,9 +488,9 @@ function WithdrawFlow({ step, setStep, onClose }: { step: WithdrawStep; setStep:
     >
       <div className="rounded-[22px] bg-surface-2 px-5 py-4">
         <p className="text-xs text-dim">Available balance</p>
-        <p className="font-display text-[28px] font-bold text-accent">{money(balance)}</p>
+        <p className="font-display text-[28px] font-bold text-accent">{money(max)}</p>
       </div>
-      <Field label="Amount" error={errors.amount} hint="Please enter the amount you want to withdraw">
+      <Field label="Amount" error={errors.amount} hint={`Please enter the amount you want to withdraw (minimum ${money(min)})`}>
         <Input
           value={amount}
           onChange={(e) => {
@@ -311,36 +509,15 @@ function WithdrawFlow({ step, setStep, onClose }: { step: WithdrawStep; setStep:
           <button
             key={pct}
             type="button"
-            onClick={() => setAmount(((Math.floor(balance * pct) / 100) || 0).toFixed(2))}
+            onClick={() => setAmount(((Math.floor(max * pct) / 100) || 0).toFixed(2))}
             className="h-9 rounded-full bg-surface px-4 text-xs font-medium text-muted transition hover:bg-surface-3 hover:text-text"
           >
             {pct === 100 ? "Max" : `${pct}%`}
           </button>
         ))}
       </div>
-      <Field
-        label="Withdraw To"
-        error={errors.bank}
-        hint={bankAccounts.length ? undefined : "Add a bank account first to withdraw."}
-        action={
-          <Link href="/organizer/wallet/bank-accounts/add" className="text-xs font-medium text-accent hover:underline">
-            + Add bank
-          </Link>
-        }
-      >
-        <div className="flex max-h-[220px] flex-col gap-2 overflow-y-auto" role="radiogroup">
-          {bankAccounts.map((b) => (
-            <BankChoice
-              key={b.id}
-              bank={b}
-              active={b.id === bankId}
-              onClick={() => {
-                setBankId(b.id);
-                if (errors.bank) setErrors((x) => ({ ...x, bank: undefined }));
-              }}
-            />
-          ))}
-        </div>
+      <Field label="Withdraw To" error={errors.bank}>
+        <PayoutChoice wallet={wallet} active manage={payout.manage} />
       </Field>
       <Button type="submit" variant="white" size="lg" block>
         Continue

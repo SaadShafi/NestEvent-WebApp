@@ -1,25 +1,47 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
+import { api } from "@/lib/api";
+import { getEventAccess } from "@/lib/event-access";
+import { ingestEvents } from "@/lib/event-sync";
 import { ago, bucketOf, RATING_BUCKETS, useOrgReviews } from "@/lib/reviews";
 import { useNest } from "@/lib/store";
 import { cn } from "@/lib/utils";
 import { FlowPage } from "@/components/shell/flow-layout";
 import { Button } from "@/components/ui/button";
 import { IconUser } from "@/components/ui/icons";
-import { Avatar, EmptyState } from "@/components/ui/primitives";
+import { Avatar, EmptyState, Spinner } from "@/components/ui/primitives";
 import { StarRow } from "@/components/ui/star-row";
 
 /** "Rating & Reviews" for the event's organizer. Bucket cards filter the list. */
 export function RatingReviews({ id }: { id: string }) {
   const event = useNest((s) => s.events.find((e) => e.id === id));
-  const { reviews, average } = useOrgReviews(event?.organizationId);
+  const { reviews, average, count, loading } = useOrgReviews(event?.organizationId);
   const [bucket, setBucket] = useState<number | null>(null);
+  const [missing, setMissing] = useState(false);
+
+  useEffect(() => {
+    if (useNest.getState().events.some((e) => e.id === id)) return;
+    let live = true;
+    api.events
+      .get(id, getEventAccess(id))
+      .then((dto) => live && ingestEvents([dto]))
+      .catch(() => live && setMissing(true));
+    return () => {
+      live = false;
+    };
+  }, [id]);
 
   if (!event) {
     return (
       <FlowPage title="Rating & Reviews" backHref="/dashboard" width="md">
-        <EmptyState title="Event not found" action={<Button href="/dashboard">Back to Dashboard</Button>} />
+        {missing ? (
+          <EmptyState title="Event not found" action={<Button href="/dashboard">Back to Dashboard</Button>} />
+        ) : (
+          <div className="grid place-items-center py-24">
+            <Spinner />
+          </div>
+        )}
       </FlowPage>
     );
   }
@@ -35,7 +57,7 @@ export function RatingReviews({ id }: { id: string }) {
             <span className="text-[64px] font-semibold leading-none text-text">{average.toFixed(1)}</span>
             <div className="flex flex-col gap-2">
               <StarRow value={average} size={26} gap="gap-1.5" />
-              <span className="text-[17px] text-muted">Based On {reviews.length} Ratings</span>
+              <span className="text-[17px] text-muted">Based On {count} Ratings</span>
             </div>
           </div>
         </div>
@@ -61,8 +83,15 @@ export function RatingReviews({ id }: { id: string }) {
           })}
         </div>
 
-        {list.length === 0 ? (
-          <EmptyState title="No reviews here yet" sub="Pick another rating to see more reviews." />
+        {loading ? (
+          <div className="grid place-items-center py-10">
+            <Spinner />
+          </div>
+        ) : list.length === 0 ? (
+          <EmptyState
+            title="No reviews here yet"
+            sub={reviews.length ? "Pick another rating to see more reviews." : "Reviews from guests who attended will show up here."}
+          />
         ) : (
           list.map((r) => (
             <article key={r.id} className="flex flex-col gap-4 rounded-[22px] bg-surface-2 px-4 py-5">

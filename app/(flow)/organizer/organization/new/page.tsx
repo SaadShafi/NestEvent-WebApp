@@ -1,20 +1,23 @@
 "use client";
 
 import Image from "next/image";
-import { useRouter } from "next/navigation";
-import { useState, type ReactNode } from "react";
-import { ORG_CATEGORIES, ORG_TYPES } from "@/lib/data";
+import { useRouter, useSearchParams } from "next/navigation";
+import { Suspense, useEffect, useState, type ReactNode } from "react";
+import { api, errorMessage, isApiError } from "@/lib/api";
+import { loadMyOrganizations, loadTaxonomy } from "@/lib/api/session";
+import type { OrganizationDto, OrganizationInput } from "@/lib/api/types";
 import { useNest } from "@/lib/store";
-import type { LocationValue, Organization, SocialLinks } from "@/lib/types";
-import { isEmail, uid } from "@/lib/utils";
+import type { LocationValue, SocialLinks } from "@/lib/types";
+import { isEmail } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
 import { Chip, Field, Input, PhoneInput, Select, Textarea, Toggle } from "@/components/ui/form";
 import { FlowPage } from "@/components/shell/flow-layout";
-import { DisplayTitle } from "@/components/ui/primitives";
+import { DisplayTitle, Spinner } from "@/components/ui/primitives";
 import { LocationInput } from "@/components/ui/location-input";
 import { MediaThumb, PhotoGuidelineTile, UploadZone } from "@/components/ui/uploader";
 import { useToast } from "@/components/ui/toast";
 import { IconInstagram, IconSnapchat, IconX, IconYoutube } from "@/components/ui/icons";
+import { e164, splitPhone, toApiMedia } from "../_lib/org-api";
 
 type SocialKey = keyof SocialLinks;
 
@@ -26,31 +29,79 @@ const SOCIALS: { key: SocialKey; icon: ReactNode; label: string }[] = [
 ];
 
 export default function CreateOrganizationPage() {
+  return (
+    <Suspense fallback={null}>
+      <CreateOrganization />
+    </Suspense>
+  );
+}
+
+/** Create (POST /organizations) or, with `?edit=<orgId>`, edit (PATCH /organizations/:id) an organization. */
+function CreateOrganization() {
+  const editId = useSearchParams().get("edit");
+  const [initial, setInitial] = useState<OrganizationDto | null>(null);
+  const [failed, setFailed] = useState<string | null>(null);
+  const toast = useToast();
+
+  useEffect(() => {
+    if (!editId) return;
+    api.organizations
+      .get(editId)
+      .then(setInitial)
+      .catch((e) => {
+        setFailed(errorMessage(e));
+        toast(errorMessage(e), "error");
+      });
+  }, [editId, toast]);
+
+  if (editId && !initial) {
+    return (
+      <FlowPage title="Back" backHref={`/organizer/organization/${editId}/details`} width="sm">
+        {failed ? <p className="text-text">{failed}</p> : <Spinner />}
+      </FlowPage>
+    );
+  }
+  return <OrganizationForm initial={initial} />;
+}
+
+const socialState = (o?: OrganizationDto | null) => {
+  const v = (k: SocialKey) => ({ url: o?.socials?.[k] ?? "", on: !!o?.socials?.[k] });
+  return { instagram: v("instagram"), x: v("x"), youtube: v("youtube"), snapchat: v("snapchat") };
+};
+
+function OrganizationForm({ initial }: { initial: OrganizationDto | null }) {
   const router = useRouter();
   const toast = useToast();
-  const addOrganization = useNest((s) => s.addOrganization);
+  const setActiveOrg = useNest((s) => s.setActiveOrg);
+  const orgTypes = useNest((s) => s.taxonomy.org_type);
+  const orgCategories = useNest((s) => s.taxonomy.org_category);
+  const editing = !!initial;
+  const phone0 = splitPhone(initial?.phone);
 
-  const [cover, setCover] = useState<string | undefined>();
-  const [logo, setLogo] = useState<string | undefined>();
-  const [name, setName] = useState("");
-  const [type, setType] = useState("");
-  const [description, setDescription] = useState("");
-  const [categories, setCategories] = useState<string[]>([]);
-  const [email, setEmail] = useState("");
-  const [dial, setDial] = useState("+1");
-  const [phone, setPhone] = useState("");
-  const [social, setSocial] = useState<Record<SocialKey, { url: string; on: boolean }>>({
-    instagram: { url: "", on: false },
-    x: { url: "", on: false },
-    youtube: { url: "", on: false },
-    snapchat: { url: "", on: false },
-  });
+  useEffect(() => {
+    void loadTaxonomy("org_type");
+    void loadTaxonomy("org_category");
+  }, []);
+
+  const [cover, setCover] = useState<string | undefined>(initial?.cover);
+  const [logo, setLogo] = useState<string | undefined>(initial?.logo);
+  const [name, setName] = useState(initial?.name ?? "");
+  const [type, setType] = useState(initial?.type ?? "");
+  const [description, setDescription] = useState(initial?.description ?? "");
+  const [categories, setCategories] = useState<string[]>(initial?.categories ?? []);
+  const [email, setEmail] = useState(initial?.email ?? "");
+  const [dial, setDial] = useState(phone0.dial);
+  const [phone, setPhone] = useState(phone0.number);
+  const [social, setSocial] = useState<Record<SocialKey, { url: string; on: boolean }>>(() => socialState(initial));
   const [socialRows, setSocialRows] = useState<SocialKey[]>(["instagram", "x", "youtube", "snapchat"]);
-  const [country, setCountry] = useState("");
-  const [city, setCity] = useState("");
-  const [location, setLocation] = useState<LocationValue | null>(null);
-  const [zipcode, setZipcode] = useState("");
+  const [country, setCountry] = useState(initial?.location?.country ?? "");
+  const [city, setCity] = useState(initial?.location?.city ?? "");
+  const [location, setLocation] = useState<LocationValue | null>(
+    initial?.location?.address ? { ...initial.location, address: initial.location.address } : null,
+  );
+  const [zipcode, setZipcode] = useState(initial?.location?.zipcode ?? "");
   const [errors, setErrors] = useState<Record<string, string>>({});
+  const [busy, setBusy] = useState(false);
 
   const toggleCategory = (c: string) => setCategories((cs) => (cs.includes(c) ? cs.filter((x) => x !== c) : [...cs, c]));
 
@@ -63,7 +114,7 @@ export default function CreateOrganizationPage() {
     }
   };
 
-  const submit = () => {
+  const submit = async () => {
     const errs: Record<string, string> = {};
     if (!name.trim()) errs.name = "Organization name is required";
     if (!type) errs.type = "Choose an organization type";
@@ -75,41 +126,59 @@ export default function CreateOrganizationPage() {
     (Object.keys(social) as SocialKey[]).forEach((k) => {
       if (social[k].on && social[k].url.trim()) links[k] = social[k].url.trim();
     });
-    const org: Organization = {
-      id: uid("org"),
-      name: name.trim(),
-      type,
-      description: description.trim() || undefined,
-      categories,
-      logo,
-      cover,
-      email: email.trim() || undefined,
-      phone: phone ? `${dial} ${phone}` : undefined,
-      social: links,
-      location: { address: location?.address ?? [city, country].filter(Boolean).join(", "), lat: location?.lat, lng: location?.lng, country, city, zipcode },
-      rating: 0,
-      ratingCount: "0",
-      followers: "0",
-      verified: false,
-      team: [],
-      ownerId: "me",
-    };
-    addOrganization(org);
-    toast("Organization saved", "success");
-    router.push(`/organizer/organization/${org.id}/team`);
+    const address = location?.address ?? [city, country].filter(Boolean).join(", ");
+    setBusy(true);
+    try {
+      const [logoUrl, coverUrl] = await Promise.all([toApiMedia(logo, "org_logo", "logo"), toApiMedia(cover, "org_cover", "cover")]);
+      const body: OrganizationInput = {
+        name: name.trim(),
+        type,
+        description: description.trim() || undefined,
+        categories,
+        logo: logoUrl,
+        cover: coverUrl,
+        email: email.trim() || undefined,
+        phone: e164(dial, phone),
+        socials: links,
+        location:
+          address || zipcode
+            ? { address: address || undefined, lat: location?.lat, lng: location?.lng, country: country || undefined, city: city || undefined, zipcode: zipcode || undefined }
+            : undefined,
+      };
+      if (initial) {
+        await api.organizations.update(initial.id, body);
+        await loadMyOrganizations();
+        toast("Organization updated", "success");
+        router.push(`/organizer/organization/${initial.id}/details`);
+        return;
+      }
+      const org = await api.organizations.create(body);
+      // creating an organization makes the user a host
+      api.users.setMode("host").catch(() => {});
+      await loadMyOrganizations();
+      setActiveOrg(org.id);
+      toast("Organization saved", "success");
+      router.push(`/organizer/organization/${org.id}/team`);
+    } catch (e) {
+      if (isApiError(e, "ORGANIZATION_NAME_TAKEN")) setErrors({ name: "An organization with this name already exists" });
+      else if (isApiError(e, "INVALID_TAXONOMY")) setErrors({ type: "Choose a type and categories from the list" });
+      toast(errorMessage(e), "error");
+    } finally {
+      setBusy(false);
+    }
   };
 
   return (
-    <FlowPage title="Back" backHref="/organizer/events" width="sm">
+    <FlowPage title="Back" backHref={initial ? `/organizer/organization/${initial.id}/details` : "/organizer/events"} width="sm">
       <form
         className="flex flex-col gap-6"
         onSubmit={(e) => {
           e.preventDefault();
-          submit();
+          void submit();
         }}
       >
-        <DisplayTitle sub="Start organization inside existing account.">
-          Create
+        <DisplayTitle sub={editing ? "Update your organization profile." : "Start organization inside existing account."}>
+          {editing ? "Edit" : "Create"}
           <br />
           Organization
         </DisplayTitle>
@@ -167,7 +236,7 @@ export default function CreateOrganizationPage() {
             value={type}
             onChange={(e) => setType(e.target.value)}
             placeholder="Select type"
-            options={ORG_TYPES.map((t) => ({ value: t, label: t }))}
+            options={(orgTypes ?? []).map((t) => ({ value: t.key, label: t.label }))}
           />
         </Field>
 
@@ -177,9 +246,9 @@ export default function CreateOrganizationPage() {
 
         <Field label="Categories">
           <div className="flex flex-wrap gap-2">
-            {ORG_CATEGORIES.map((c) => (
-              <Chip key={c} active={categories.includes(c)} removable onClick={() => toggleCategory(c)} size="md">
-                {c}
+            {(orgCategories ?? []).map((c) => (
+              <Chip key={c.key} active={categories.includes(c.key)} removable onClick={() => toggleCategory(c.key)} size="md">
+                {c.label}
               </Chip>
             ))}
           </div>
@@ -246,7 +315,7 @@ export default function CreateOrganizationPage() {
           <Input value={zipcode} onChange={(e) => setZipcode(e.target.value)} placeholder="Enter" />
         </Field>
 
-        <Button type="submit" variant="white" size="md" block className="mt-2">
+        <Button type="submit" variant="white" size="md" block className="mt-2" loading={busy}>
           Save & Continue
         </Button>
       </form>

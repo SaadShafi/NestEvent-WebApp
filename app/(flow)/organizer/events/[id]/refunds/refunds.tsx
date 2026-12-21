@@ -1,14 +1,16 @@
 "use client";
 
 import { useMemo, useState } from "react";
+import { api, errorMessage, fromCents, isApiError } from "@/lib/api";
+import type { RefundableDto } from "@/lib/api/types";
 import { money } from "@/lib/data";
 import type { EventItem } from "@/lib/types";
 import { Button } from "@/components/ui/button";
-import { Avatar, EmptyState, Modal } from "@/components/ui/primitives";
+import { Avatar, EmptyState, Modal, Spinner } from "@/components/ui/primitives";
 import { useToast } from "@/components/ui/toast";
 import { IconCheck, IconClose } from "@/components/ui/icons";
-import { stamp, ticketTag, useEventOps, type RefundRequest, type RefundStatus as Status } from "../_lib/event-ops";
-import { OpsPage, StatusPill, UnderlineTabs } from "../_lib/ops-ui";
+import { stamp, ticketTag, useLoad, useRefundRequests, type RefundRequest, type RefundStatus as Status } from "../_lib/event-ops";
+import { LoadMore, LoadState, OpsPage, StatusPill, UnderlineTabs } from "../_lib/ops-ui";
 
 // Figma tabs: Upcoming (pending) · Processed (approved / refunded) · Rejected (declined)
 const TABS: { value: Status; label: string }[] = [
@@ -34,28 +36,56 @@ function RefundStatus({ r }: { r: RefundRequest }) {
 /** Refund Requests — approve / decline pending refunds for this event. */
 function RefundList({ event }: { event: EventItem }) {
   const toast = useToast();
-  const { refunds, resolveRefund } = useEventOps(event);
   const [tab, setTab] = useState<Status>("pending");
+  // Upcoming = tab pending; Processed / Rejected both come from tab resolved
+  const { refunds, loading, error, reload, hasMore, loadingMore, loadMore } = useRefundRequests(event, tab === "pending" ? "pending" : "resolved");
   const [detailId, setDetailId] = useState<string | null>(null);
+  const [busy, setBusy] = useState<string | null>(null);
 
   const rows = useMemo(() => refunds.filter((r) => r.status === tab), [refunds, tab]);
   const detail = refunds.find((r) => r.id === detailId) ?? null;
+  // GET /host/orders/:id/refunds → what is still refundable
+  const refundable = useLoad<RefundableDto>(detailId, () => api.orders.refunds(detailId!));
 
-  const decide = (r: RefundRequest, action: "refunded" | "declined") => {
-    resolveRefund(r.id, action);
-    toast(action === "refunded" ? `Refund of ${money(r.order.total)} approved` : "Refund request rejected", action === "refunded" ? "success" : "info");
+  // full refund by default (POST /host/orders/:id/refund/approve with no ticketIds / amount)
+  const decide = async (r: RefundRequest, action: "refunded" | "declined") => {
+    if (busy) return false;
+    setBusy(r.id);
+    try {
+      if (action === "refunded") {
+        const res = await api.orders.approveRefund(r.id, {});
+        const amount = res.refundedAmount ? fromCents(res.refundedAmount) : r.order.total;
+        toast(`Refund of ${money(amount)} approved`, "success");
+      } else {
+        await api.orders.declineRefund(r.id);
+        toast("Refund request rejected", "info");
+      }
+      reload();
+      return true;
+    } catch (e) {
+      if (isApiError(e, "REFUND_EXCEEDS_REMAINING")) {
+        const max = (e.details as { max?: number } | undefined)?.max;
+        toast(max != null ? `At most ${money(fromCents(max))} can still be refunded for this order` : errorMessage(e), "error");
+      } else toast(errorMessage(e), "error");
+      reload();
+      return false;
+    } finally {
+      setBusy(null);
+    }
   };
-  const resolve = (action: "refunded" | "declined") => {
+  const resolve = async (action: "refunded" | "declined") => {
     if (!detail) return;
-    decide(detail, action);
-    setDetailId(null);
+    if (await decide(detail, action)) setDetailId(null);
   };
+  const more = () => loadMore().catch((e) => toast(errorMessage(e), "error"));
 
   return (
     <div className="flex max-w-[640px] flex-col gap-8">
       <UnderlineTabs tabs={TABS} value={tab} onChange={setTab} />
 
-      {rows.length === 0 ? (
+      {loading || (error && !refunds.length) ? (
+        <LoadState loading={loading} error={error} onRetry={reload} />
+      ) : rows.length === 0 ? (
         <EmptyState
           title={tab === "pending" ? "No upcoming requests" : tab === "refunded" ? "Nothing processed yet" : "Nothing rejected"}
           sub={tab === "pending" ? "Refund requests from attendees will appear here." : "Resolved refund requests are listed here."}
@@ -87,11 +117,12 @@ function RefundList({ event }: { event: EventItem }) {
                   </button>
                 </div>
                 {r.status === "pending" && (
-                  <div className="flex shrink-0 items-center gap-3 sm:gap-4">
+                  <div className="flex shrink-0 items-center gap-3 sm:gap-4" aria-busy={busy === r.id}>
                     <button
                       type="button"
                       onClick={() => decide(r, "declined")}
-                      className="grid h-12 w-12 place-items-center rounded-full bg-[#141414] text-text transition hover:bg-black sm:h-16 sm:w-16"
+                      disabled={!!busy}
+                      className="grid h-12 w-12 place-items-center rounded-full bg-[#141414] text-text transition hover:bg-black disabled:opacity-60 sm:h-16 sm:w-16"
                       aria-label={`Reject refund for ${r.order.buyerName}`}
                       title="Reject"
                     >
@@ -100,11 +131,12 @@ function RefundList({ event }: { event: EventItem }) {
                     <button
                       type="button"
                       onClick={() => decide(r, "refunded")}
-                      className="grid h-12 w-12 place-items-center rounded-full bg-[#62b22f] text-white transition hover:brightness-110 sm:h-16 sm:w-16"
+                      disabled={!!busy}
+                      className="grid h-12 w-12 place-items-center rounded-full bg-[#62b22f] text-white transition hover:brightness-110 disabled:opacity-60 sm:h-16 sm:w-16"
                       aria-label={`Approve refund for ${r.order.buyerName}`}
                       title="Approve"
                     >
-                      <IconCheck size={26} />
+                      {busy === r.id ? <Spinner className="border-white border-t-transparent" /> : <IconCheck size={26} />}
                     </button>
                   </div>
                 )}
@@ -113,6 +145,7 @@ function RefundList({ event }: { event: EventItem }) {
           ))}
         </div>
       )}
+      <LoadMore show={hasMore && !loading} loading={loadingMore} onClick={more} />
 
       <Modal open={!!detail} onClose={() => setDetailId(null)} title="Refund Request" className="max-h-[90dvh] overflow-y-auto">
         {detail && (
@@ -128,21 +161,42 @@ function RefundList({ event }: { event: EventItem }) {
             </div>
 
             <div className="flex flex-col">
-              {detail.order.tickets.map((t) => (
-                <div key={t.id} className="flex items-center justify-between gap-3 py-2 text-sm">
+              {detail.order.raw.lines.map((l) => (
+                <div key={l.ticketTypeId} className="flex items-center justify-between gap-3 py-2 text-sm">
                   <span className="text-muted">
-                    {t.ticketTypeName} × {t.qty}
+                    {l.name} × {l.qty}
                   </span>
-                  <span className="font-medium text-text">{money(t.qty * t.unitPrice)}</span>
+                  <span className="font-medium text-text">{money(fromCents(l.lineTotal))}</span>
                 </div>
               ))}
-              <div className="flex items-center justify-between gap-3 py-2 text-sm">
-                <span className="text-muted">Tax</span>
-                <span className="font-medium text-text">{money(detail.order.tax)}</span>
-              </div>
+              {(detail.order.raw.feeLines ?? [])
+                .filter((f) => f.key !== "tickets")
+                .map((f) => (
+                  <div key={`${f.key}-${f.label}`} className="flex items-center justify-between gap-3 py-2 text-sm">
+                    <span className="text-muted">{f.label}</span>
+                    <span className="font-medium text-text">
+                      {f.key === "discount" ? "-" : ""}
+                      {money(fromCents(Math.abs(f.amount)))}
+                    </span>
+                  </div>
+                ))}
               <div className="mt-1 flex items-center justify-between gap-3 border-t border-border pt-3">
                 <span className="text-[15px] font-semibold text-text">Refund total</span>
-                <span className="font-display text-[20px] font-bold text-text">{money(detail.order.total)}</span>
+                <span className="font-display text-[20px] font-bold text-text">
+                  {money(refundable.data && detail.status === "pending" ? fromCents(refundable.data.remaining) : detail.order.total)}
+                </span>
+              </div>
+              <div className="flex items-center justify-between gap-3 py-1 text-xs text-dim">
+                {refundable.loading ? (
+                  <Spinner className="h-4 w-4" />
+                ) : refundable.data ? (
+                  <>
+                    <span>Refundable remaining</span>
+                    <span>
+                      {money(fromCents(refundable.data.remaining))} of {money(fromCents(refundable.data.captured))}
+                    </span>
+                  </>
+                ) : null}
               </div>
             </div>
 
@@ -153,10 +207,10 @@ function RefundList({ event }: { event: EventItem }) {
 
             {detail.status === "pending" ? (
               <div className="mt-1 grid grid-cols-2 gap-3">
-                <Button variant="danger" onClick={() => resolve("declined")}>
+                <Button variant="danger" loading={busy === detail.id} onClick={() => resolve("declined")}>
                   Reject
                 </Button>
-                <Button variant="white" onClick={() => resolve("refunded")}>
+                <Button variant="white" loading={busy === detail.id} onClick={() => resolve("refunded")}>
                   Approve
                 </Button>
               </div>

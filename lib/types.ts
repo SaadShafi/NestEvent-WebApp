@@ -81,6 +81,16 @@ export interface TicketType {
   accessArea?: string;
   notes?: string;
   saleEnds?: string;
+  // API fields
+  /** Advertised all-in price (buyer-paid fees included), dollars. */
+  allInPrice?: number;
+  sold?: number;
+  available?: number;
+  status?: "available" | "popular" | "sold_out" | "locked" | "not_on_sale";
+  lockReason?: string;
+  hidden?: boolean;
+  isGuestList?: boolean;
+  enabled?: boolean;
 }
 
 export type EventVisibility =
@@ -146,6 +156,22 @@ export interface EventItem {
   validity?: { enabled: boolean; rules: ValidityRule[] };
   promoCodes?: PromoCode[];
   trackingLinks?: TrackingLink[];
+  // API fields
+  slug?: string;
+  timezone?: string;
+  startAt?: string;
+  endAt?: string;
+  /** Raw API status (draft | pending_review | published | suspended | cancelled | completed). */
+  apiStatus?: string;
+  version?: number;
+  feePayer?: "buyer" | "organizer";
+  terms?: { version: number; body?: string };
+  unlocked?: boolean;
+  favorited?: boolean;
+  rating?: number | null;
+  ratingCount?: number;
+  genre?: string;
+  lineup?: string;
 }
 
 export interface TicketGroup {
@@ -263,6 +289,12 @@ export interface OrderTicket {
   qty: number;
   unitPrice: number;
   code: string;
+  // API fields (one OrderTicket per issued ticket when loaded from the API)
+  qrPayload?: string;
+  status?: "valid" | "used" | "refunded" | "cancelled" | "void";
+  holderName?: string;
+  validity?: { display?: "upcoming" | "valid" | "expired"; validFrom?: string; validUntil?: string };
+  scannedAt?: string;
 }
 
 export interface Order {
@@ -279,6 +311,16 @@ export interface Order {
   /** "door" = sold in person by the organizer (Door Sales). */
   channel?: "online" | "door";
   payment?: "cash" | "card";
+  // API fields
+  orderNumber?: string;
+  status?: string;
+  source?: "purchase" | "rsvp" | "complimentary" | "door";
+  discount?: number;
+  feeLines?: { label: string; amount: number; key: string }[];
+  refundedAmount?: number;
+  confirmationMessage?: string;
+  buyer?: { name?: string; email?: string; phone?: string; avatar?: string };
+  event?: { title?: string; cover?: string; startAt?: string };
 }
 
 export interface DeliveryAddress {

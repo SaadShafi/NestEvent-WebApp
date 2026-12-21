@@ -2,17 +2,6 @@
 
 import { create } from "zustand";
 import { persist, createJSONStorage } from "zustand/middleware";
-import {
-  AUTO_REPLIES,
-  CONVERSATIONS,
-  EVENTS,
-  MESSAGES,
-  ORGANIZATIONS,
-  POSTS,
-  COMMENTS,
-  EV1_EXTRAS,
-  VIP_TIERS,
-} from "./data";
 import { orderTotals } from "./pricing";
 import type {
   CartLine,
@@ -36,6 +25,8 @@ import type {
   User,
 } from "./types";
 import { ticketCode, uid } from "./utils";
+import type { TaxonomyKind } from "./api/endpoints";
+import type { OrgRole, TaxonomyItemDto } from "./api/types";
 
 export interface DraftEvent extends Partial<EventItem> {
   id: string;
@@ -80,12 +71,26 @@ export interface NestState {
   invitations: TeamInvitation[];
   smsBlasts: SmsBlast[];
   boosts: BoostCampaign[];
+  // API session
+  /** Organizations the signed-in user belongs to, with their role (GET /organizations/me). */
+  myOrgs: { id: string; role: OrgRole }[];
+  /** Organization the organizer dashboard is working on. */
+  activeOrgId: string | null;
+  /** CMS lists (GET /taxonomy/:kind), keyed by kind. */
+  taxonomy: Partial<Record<TaxonomyKind, TaxonomyItemDto[]>>;
+  /** Unread notification count from the API / socket. */
+  unreadCount: number;
 
   // actions
   setHydrated: () => void;
+  setActiveOrg: (id: string | null) => void;
+  /** Insert or replace events by id (API loads). */
+  upsertEvents: (list: EventItem[]) => void;
+  upsertOrders: (list: Order[]) => void;
+  upsertOrganizations: (list: Organization[]) => void;
   setRole: (r: Role) => void;
-  signIn: (email: string, role?: Role) => void;
-  signUp: (u: Partial<User>) => void;
+  /** Signed-in user from the API (null = signed out). */
+  setUser: (u: User | null) => void;
   signOut: () => void;
   updateUser: (patch: Partial<User>) => void;
   setOnboarded: (v: boolean) => void;
@@ -139,112 +144,6 @@ export interface NestState {
   addBoost: (b: Omit<BoostCampaign, "id" | "createdAt" | "impressions" | "clicks" | "status">) => BoostCampaign;
 }
 
-const SEED_SMS: SmsBlast[] = [
-  {
-    id: "sms-1",
-    title: "Doors open at 8 PM tonight",
-    message: "Doors open at 8 PM tonight at Brooklyn Bridge. Bring your QR ticket and a valid ID. See you there!",
-    audience: "current",
-    scope: "event",
-    eventId: "ev-1",
-    consentOnly: true,
-    recipients: 1005,
-    delivered: 0,
-    failed: 0,
-    pending: 1005,
-    status: "active",
-    createdAt: "2026-12-18T15:00:00.000Z",
-  },
-  {
-    id: "sms-2",
-    title: "Thanks for coming to Night Bloom",
-    message: "Thanks for partying with Night Bloom! Early access to our next event drops Friday — watch this space.",
-    audience: "past",
-    scope: "all",
-    consentOnly: true,
-    recipients: 2340,
-    delivered: 2298,
-    failed: 42,
-    pending: 0,
-    status: "completed",
-    createdAt: "2026-11-30T19:00:00.000Z",
-  },
-  {
-    id: "sms-3",
-    title: "50% off VIP — today only",
-    message: "50% off VIP for the next 2 hours!!! Reply STOP to opt out.",
-    audience: "both",
-    scope: "all",
-    consentOnly: false,
-    recipients: 3100,
-    delivered: 0,
-    failed: 0,
-    pending: 0,
-    status: "rejected",
-    createdAt: "2026-11-12T12:00:00.000Z",
-  },
-];
-const SEED_BOOSTS: BoostCampaign[] = [
-  {
-    id: "bst-1",
-    eventId: "ev-1",
-    days: 7,
-    dailyBudget: 25,
-    total: 176.79,
-    startsAt: "2026-12-15T09:00:00.000Z",
-    status: "active",
-    impressions: 18420,
-    clicks: 1284,
-    createdAt: "2026-12-15T09:00:00.000Z",
-  },
-  {
-    id: "bst-2",
-    eventId: "ev-3",
-    days: 3,
-    dailyBudget: 40,
-    total: 121.22,
-    startsAt: "2026-11-20T09:00:00.000Z",
-    status: "completed",
-    impressions: 9630,
-    clicks: 702,
-    createdAt: "2026-11-20T09:00:00.000Z",
-  },
-];
-
-const DEMO_INVITATION: TeamInvitation = {
-  id: "inv-timeless",
-  organizationId: "org-timeless",
-  organizationName: "Timeless Organizer",
-  invitedBy: "Alex Morgan",
-  role: "Door Manager",
-  status: "pending",
-  createdAt: "2026-12-20T18:00:00.000Z",
-};
-const INVITE_NOTIFICATION = {
-  id: "n-invite",
-  text: "Alex Morgan invited you to join Timeless Organizer as a Door Manager.",
-  read: false,
-  at: "2026-12-20T18:00:00.000Z",
-  href: `/team-invitation/${DEMO_INVITATION.id}`,
-};
-
-const DEMO_USER: User = {
-  id: "me",
-  firstName: "Jon",
-  lastName: "Snow",
-  email: "jon@nest.app",
-  phone: "+1 555 010 2030",
-  avatar: "/images/avatars/a1.png",
-  cover: "/images/posters/crowd.jpg",
-  title: "Event Manager",
-  bio: "It Is A Long Established Fact That A Reader Will Be Distracted By The Readable Content Of A Page When Looking At Its Layout.",
-  location: { address: "Huston's Texas", city: "Houston", country: "USA" },
-  rating: 4.0,
-  verified: true,
-  role: "guest",
-  stats: { posts: 845, followers: 15700, followings: 256 },
-};
-
 export const useNest = create<NestState>()(
   persist(
     (set, get) => ({
@@ -254,55 +153,88 @@ export const useNest = create<NestState>()(
       onboarded: false,
       interests: [],
       favorites: [],
-      following: ["u-kesha"],
-      followers: ["u-shanaya", "u-angelina", "u-natasha", "u-jane", "u-katty", "u-johnny", "u-rose"],
-      followRequests: ["u-tolan", "u-robert"],
+      following: [],
+      followers: [],
+      followRequests: [],
       savedPosts: [],
       likedPosts: [],
       currentLocation: "",
-      notifications: [
-        { id: "n-1", text: "Your VIP ticket for NY Rap Music Fest is confirmed.", read: false, at: new Date().toISOString() },
-        { id: "n-2", text: "Night Bloom posted a new event near you.", read: false, at: new Date().toISOString() },
-        INVITE_NOTIFICATION,
-      ],
+      notifications: [],
       cart: null,
       addresses: [],
       orders: [],
-      events: EVENTS,
-      posts: POSTS,
-      comments: COMMENTS,
-      conversations: CONVERSATIONS,
-      messages: MESSAGES,
-      organizations: ORGANIZATIONS,
+      events: [],
+      posts: [],
+      comments: [],
+      conversations: [],
+      messages: [],
+      organizations: [],
       draft: null,
       rsvps: [],
       unlockedEvents: [],
       refundRequests: [],
       reviews: [],
       doorOrders: [],
-      invitations: [DEMO_INVITATION],
-      smsBlasts: SEED_SMS,
-      boosts: SEED_BOOSTS,
+      invitations: [],
+      smsBlasts: [],
+      boosts: [],
+      myOrgs: [],
+      activeOrgId: null,
+      taxonomy: {},
+      unreadCount: 0,
 
       setHydrated: () => set({ hydrated: true }),
+      setActiveOrg: (activeOrgId) => set({ activeOrgId }),
+      upsertEvents: (list) =>
+        set((s) => {
+          const byId = new Map(list.map((e) => [e.id, e]));
+          const kept = s.events.map((e) => (byId.has(e.id) ? { ...e, ...byId.get(e.id)! } : e));
+          const known = new Set(s.events.map((e) => e.id));
+          return { events: [...kept, ...list.filter((e) => !known.has(e.id))] };
+        }),
+      upsertOrders: (list) =>
+        set((s) => {
+          const byId = new Map(list.map((o) => [o.id, o]));
+          const known = new Set(s.orders.map((o) => o.id));
+          return {
+            orders: [...list.filter((o) => !known.has(o.id)), ...s.orders.map((o) => (byId.has(o.id) ? { ...o, ...byId.get(o.id)! } : o))],
+          };
+        }),
+      upsertOrganizations: (list) =>
+        set((s) => {
+          const byId = new Map(list.map((o) => [o.id, o]));
+          const known = new Set(s.organizations.map((o) => o.id));
+          return {
+            organizations: [
+              ...s.organizations.map((o) => (byId.has(o.id) ? { ...o, ...byId.get(o.id)! } : o)),
+              ...list.filter((o) => !known.has(o.id)),
+            ],
+          };
+        }),
       setRole: (role) => set({ role }),
-      signIn: (email, role) =>
-        set((s) => ({
-          user: { ...(s.user ?? DEMO_USER), email, role: role ?? s.role },
-          role: role ?? s.role,
-        })),
-      signUp: (u) =>
-        set((s) => ({
-          user: {
-            ...DEMO_USER,
-            ...u,
-            id: "me",
-            role: s.role,
-            avatar: u.avatar ?? DEMO_USER.avatar,
-          } as User,
+      setUser: (user) => set((s) => ({ user, role: user?.role ?? s.role })),
+      signOut: () =>
+        set({
+          user: null,
           onboarded: false,
-        })),
-      signOut: () => set({ user: null, onboarded: false, cart: null }),
+          cart: null,
+          orders: [],
+          myOrgs: [],
+          activeOrgId: null,
+          notifications: [],
+          unreadCount: 0,
+          conversations: [],
+          messages: [],
+          favorites: [],
+          following: [],
+          followers: [],
+          followRequests: [],
+          savedPosts: [],
+          likedPosts: [],
+          rsvps: [],
+          refundRequests: [],
+          draft: null,
+        }),
       updateUser: (patch) => set((s) => ({ user: s.user ? { ...s.user, ...patch } : s.user })),
       setOnboarded: (v) => set({ onboarded: v }),
       setInterests: (v) => set({ interests: v }),
@@ -450,22 +382,6 @@ export const useNest = create<NestState>()(
           messages: [...s.messages, msg],
           conversations: s.conversations.map((c) => (c.id === conversationId ? { ...c, lastAt: "Just now" } : c)),
         }));
-        // simulated reply from the other participant
-        const conv = get().conversations.find((c) => c.id === conversationId);
-        if (conv) {
-          setTimeout(() => {
-            const reply: Message = {
-              id: uid("m"),
-              conversationId,
-              senderId: conv.participantId,
-              text: AUTO_REPLIES[Math.floor(Math.random() * AUTO_REPLIES.length)],
-              createdAt: new Date().toISOString(),
-            };
-            set((s) => ({
-              messages: s.messages.map((m) => (m.id === msg.id ? { ...m, read: true } : m)).concat(reply),
-            }));
-          }, 1400);
-        }
       },
       markConversationRead: (id) =>
         set((s) => ({ conversations: s.conversations.map((c) => (c.id === id ? { ...c, unread: 0 } : c)) })),
@@ -689,45 +605,41 @@ export const useNest = create<NestState>()(
     }),
     {
       name: "nest-webapp",
-      version: 3,
+      version: 4,
       // v1: seed an RSVP event (ev-5) and a password-protected event (ev-2) for the guest flows.
       migrate: (persisted, version) => {
         const st = persisted as Partial<NestState>;
-        if (version < 1 && st?.events) {
-          st.events = st.events.map((e) =>
-            e.id === "ev-5"
-              ? { ...e, attendance: "rsvp", price: 0 }
-              : e.id === "ev-2"
-                ? { ...e, visibility: "password", password: e.password ?? "nest2026" }
-                : e,
-          );
-        }
-        // v2: wizard extras (groups, rules, fees, questions, confirmation) + VIP sub-tiers on the demo event.
-        if (version < 2 && st?.events) {
-          st.events = st.events.map((e) => {
-            if (e.id !== "ev-1") return e;
-            const ids = new Set(e.ticketTypes.map((t) => t.id));
-            return {
-              ...EV1_EXTRAS,
-              ...e,
-              ticketTypes: [...e.ticketTypes, ...VIP_TIERS.filter((t) => !ids.has(t.id))],
-            };
+        // v4: the app talks to the Nest API; drop every piece of demo content kept from v1–v3.
+        if (version < 4 && st) {
+          Object.assign(st, {
+            user: null,
+            events: [],
+            posts: [],
+            comments: [],
+            conversations: [],
+            messages: [],
+            organizations: [],
+            orders: [],
+            doorOrders: [],
+            invitations: [],
+            smsBlasts: [],
+            boosts: [],
+            notifications: [],
+            following: [],
+            followers: [],
+            followRequests: [],
+            favorites: [],
+            rsvps: [],
+            refundRequests: [],
+            reviews: [],
+            unlockedEvents: [],
+            cart: null,
+            draft: null,
+            myOrgs: [],
+            activeOrgId: null,
+            taxonomy: {},
+            unreadCount: 0,
           });
-        }
-        if (version < 2 && st && !st.doorOrders) st.doorOrders = [];
-        if (version < 2 && st && !st.smsBlasts) st.smsBlasts = SEED_SMS;
-        if (version < 2 && st && !st.boosts) st.boosts = SEED_BOOSTS;
-        if (version < 2 && st && !st.invitations) {
-          st.invitations = [DEMO_INVITATION];
-          st.notifications = [...(st.notifications ?? []), INVITE_NOTIFICATION];
-        }
-        // v3: the demo team invite moved from the user's own org (Night Bloom) to Timeless Organizer.
-        if (version < 3 && st?.invitations) {
-          const old = st.invitations.find((x) => x.id === "inv-nightbloom");
-          if (old && old.status === "pending") {
-            st.invitations = [DEMO_INVITATION, ...st.invitations.filter((x) => x.id !== "inv-nightbloom")];
-            st.notifications = (st.notifications ?? []).map((n) => (n.id === INVITE_NOTIFICATION.id ? INVITE_NOTIFICATION : n));
-          }
         }
         return st as NestState;
       },

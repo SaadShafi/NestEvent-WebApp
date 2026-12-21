@@ -3,8 +3,11 @@
 import Image from "next/image";
 import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
-import { Suspense, useMemo, useState } from "react";
-import { PEOPLE, formatEventDate } from "@/lib/data";
+import { Suspense, useEffect, useState } from "react";
+import { api, errorMessage, toCents, type Dto, type EventListQuery } from "@/lib/api";
+import { orgFromApi } from "@/lib/api/mappers";
+import { loadTaxonomy } from "@/lib/api/session";
+import { categoryLabel, ingestEvents } from "@/lib/event-sync";
 import { distanceKm } from "@/lib/geo";
 import { useNest } from "@/lib/store";
 import type { EventItem, Organization, Person } from "@/lib/types";
@@ -12,7 +15,8 @@ import { cn } from "@/lib/utils";
 import { EventCard } from "@/components/ui/event-card";
 import { Chip } from "@/components/ui/form";
 import { IconArrowLeft, IconHeart, IconSearch, IconSettingsSliders, IconStar } from "@/components/ui/icons";
-import { Avatar, Badge, EmptyState, PageTitle } from "@/components/ui/primitives";
+import { Avatar, Badge, EmptyState, PageTitle, Spinner } from "@/components/ui/primitives";
+import { useToast } from "@/components/ui/toast";
 
 type Tab = "events" | "organizations" | "users" | "tonight";
 const TABS: { value: Tab; label: string }[] = [
@@ -34,7 +38,6 @@ function SearchInner() {
   const params = useSearchParams();
   const router = useRouter();
   const events = useNest((s) => s.events);
-  const organizations = useNest((s) => s.organizations);
 
   const qParam = params.get("q") ?? "";
   const catParam = (params.get("category") ?? "").toLowerCase();
@@ -66,51 +69,34 @@ function SearchInner() {
     if (TABS.some((t) => t.value === catParam)) setTab(catParam as Tab);
   }
 
-  const needle = q.trim().toLowerCase();
-  const matchEvent = (e: EventItem) =>
-    !needle ||
-    e.title.toLowerCase().includes(needle) ||
-    e.venue.toLowerCase().includes(needle) ||
-    e.category.toLowerCase().includes(needle) ||
-    (e.location.city ?? "").toLowerCase().includes(needle) ||
-    formatEventDate(e).toLowerCase().includes(needle) ||
-    e.startDate.includes(needle);
+  // live search while typing (debounced); Enter / the URL `q` apply immediately
+  const [needle, setNeedle] = useState(qParam.trim());
+  useEffect(() => {
+    const t = setTimeout(() => setNeedle(q.trim()), q.trim() === qParam.trim() ? 0 : 350);
+    return () => clearTimeout(t);
+  }, [q, qParam]);
 
-  const live = useMemo(() => events.filter((e) => e.status !== "draft"), [events]);
-
-  const eventResults = live.filter((e) => {
-    if (!matchEvent(e)) return false;
-    if (hasPrice && (e.price < min || e.price > max)) return false;
-    if (date && e.startDate !== date) return false;
-    if (hasDist && e.location.lat != null && e.location.lng != null) {
-      const d = distanceKm({ lat, lng }, { lat: e.location.lat, lng: e.location.lng });
-      if (d > dist || d < dmin) return false;
+  // Filter-screen values in the URL narrow the event list (also on plain Search, where the filter button shows a ring).
+  const filters: EventListQuery = {};
+  if (filtered) {
+    if (hasPrice) {
+      filters.priceMin = toCents(min);
+      filters.priceMax = toCents(max);
     }
-    return true;
-  });
-  // Location text: loose match against city / venue / address so "Celina, Delaware" still narrows results.
-  const locTokens = loc.toLowerCase().split(/[,\s]+/).filter((t) => t.length > 2);
-  const byLoc = locTokens.length
-    ? eventResults.filter((e) =>
-        locTokens.some((t) => `${e.location.city ?? ""} ${e.location.address} ${e.location.country ?? ""} ${e.venue}`.toLowerCase().includes(t)),
-      )
-    : eventResults;
-  const eventsShown = byLoc.length ? byLoc : eventResults;
-
-  const today = new Date().toISOString().slice(0, 10);
-  const tonight = useMemo(() => {
-    const ok = live.filter(matchEvent);
-    const todays = ok.filter((e) => e.startDate === today);
-    if (todays.length) return todays;
-    const upcoming = ok.filter((e) => e.startDate >= today).sort((a, b) => a.startDate.localeCompare(b.startDate));
-    return (upcoming.length ? upcoming : ok).slice(0, 3);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [live, needle, today]);
-
-  const orgResults = organizations.filter(
-    (o) => !needle || o.name.toLowerCase().includes(needle) || o.type.toLowerCase().includes(needle) || o.categories.some((c) => c.toLowerCase().includes(needle)),
-  );
-  const userResults = PEOPLE.filter((p) => !needle || p.name.toLowerCase().includes(needle) || (p.title ?? "").toLowerCase().includes(needle));
+    if (date) filters.date = date;
+    if (hasDist && dist > 0) {
+      filters.lat = lat;
+      filters.lng = lng;
+      filters.radiusKm = Math.min(500, dist);
+    } else if (loc) filters.city = loc.split(",")[0].trim();
+  }
+  const reqKey = JSON.stringify({ tab, needle, filters, dmin: hasDist ? dmin : 0 });
+  const results = useSearchResults(reqKey);
+  const loading = results === null;
+  const eventsShown = results?.events ?? [];
+  const tonight = results?.events ?? [];
+  const orgResults = results?.orgs ?? [];
+  const userResults = results?.users ?? [];
 
   const submit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -168,7 +154,9 @@ function SearchInner() {
           </button>
         </div>
 
-        {tab === "organizations" ? (
+        {loading ? (
+          <Loading />
+        ) : tab === "organizations" ? (
           <OrgResults list={orgResults} events={events} />
         ) : tab === "users" ? (
           <UserResults list={userResults} />
@@ -228,17 +216,84 @@ function SearchInner() {
         </div>
       </div>
 
-      {tab === "events" && (
+      {loading && <Loading />}
+      {!loading && tab === "events" && (
         <ResultsGrid list={eventsShown} empty="No events match your search." />
       )}
-      {tab === "tonight" && <ResultsGrid list={tonight} empty="Nothing happening tonight." />}
-      {tab === "organizations" && <OrgResults list={orgResults} events={events} />}
-      {tab === "users" && <UserResults list={userResults} />}
+      {!loading && tab === "tonight" && <ResultsGrid list={tonight} empty="Nothing happening tonight." />}
+      {!loading && tab === "organizations" && <OrgResults list={orgResults} events={events} />}
+      {!loading && tab === "users" && <UserResults list={userResults} />}
     </div>
   );
 }
 
-function OrgResults({ list, events }: { list: Organization[]; events: EventItem[] }) {
+type OrgResult = Organization & { following?: boolean };
+interface Results {
+  key: string;
+  events: EventItem[];
+  orgs: OrgResult[];
+  users: Person[];
+}
+
+const personFromApi = (u: Dto.PublicUserDto): Person => ({
+  id: u.id,
+  name: u.displayName || [u.firstName, u.lastName].filter(Boolean).join(" ") || "Nest user",
+  avatar: u.avatar ?? "",
+  title: u.title,
+  verified: u.verified,
+});
+
+/** Runs the search described by `reqKey` (JSON of tab, keyword and API filters); null while loading. */
+function useSearchResults(reqKey: string): Results | null {
+  const toast = useToast();
+  const [res, setRes] = useState<Results | null>(null);
+  useEffect(() => {
+    let live = true;
+    const { tab, needle, filters, dmin } = JSON.parse(reqKey) as { tab: Tab; needle: string; filters: EventListQuery; dmin: number };
+    const empty = { key: reqKey, events: [], orgs: [], users: [] };
+    const run = async (): Promise<Results> => {
+      if (tab === "organizations") {
+        const r = await api.discovery.search({ type: "organizations", q: needle || undefined, limit: 50 });
+        const orgs = (r.data as Dto.OrganizationDto[]).map((o) => ({ ...orgFromApi(o), following: o.following }));
+        useNest.getState().upsertOrganizations(orgs);
+        return { ...empty, orgs };
+      }
+      if (tab === "users") {
+        const r = await api.discovery.search({ type: "users", q: needle || undefined, limit: 50 });
+        return { ...empty, users: (r.data as Dto.PublicUserDto[]).map(personFromApi) };
+      }
+      const r = await api.events.list({ ...filters, q: needle || undefined, tonight: tab === "tonight" || undefined, sort: "soon", limit: 50 });
+      let list = ingestEvents(r.data);
+      // the API filters by max radius only; the Filter screen's minimum distance is applied here
+      if (dmin > 0 && filters.lat != null && filters.lng != null) {
+        const from = { lat: filters.lat, lng: filters.lng };
+        list = list.filter((e) => e.location.lat == null || e.location.lng == null || distanceKm(from, { lat: e.location.lat, lng: e.location.lng }) >= dmin);
+      }
+      return { ...empty, events: list };
+    };
+    run()
+      .then((r) => live && setRes(r))
+      .catch((e) => {
+        if (!live) return;
+        toast(errorMessage(e), "error");
+        setRes(empty);
+      });
+    return () => {
+      live = false;
+    };
+  }, [reqKey, toast]);
+  return res && res.key === reqKey ? res : null;
+}
+
+function Loading() {
+  return (
+    <div className="grid place-items-center py-16">
+      <Spinner />
+    </div>
+  );
+}
+
+function OrgResults({ list, events }: { list: OrgResult[]; events: EventItem[] }) {
   if (!list.length) return <EmptyState title="No organizations found" sub="Try a different name." />;
   return (
     <div className="flex flex-wrap gap-5">
@@ -259,7 +314,7 @@ function UserResults({ list }: { list: Person[] }) {
             <Avatar src={p.avatar} size={44} />
             <span className="flex min-w-0 flex-col">
               <span className="truncate text-[15px] font-semibold text-text">{p.name}</span>
-              <span className="text-[11px] font-medium text-accent">{p.title ?? "People · 4 Mutual Friends"}</span>
+              <span className="text-[11px] font-medium text-accent">{p.title ?? "People"}</span>
             </span>
           </Link>
           <Link href={`/users/${p.id}`} className="shrink-0 rounded-full bg-surface px-4 py-2 text-[11px] font-semibold text-text transition hover:bg-surface-3">
@@ -282,10 +337,38 @@ function ResultsGrid({ list, empty, sub = "Adjust your search or filters to see 
   );
 }
 
-function OrgCard({ org, events }: { org: Organization; events: EventItem[] }) {
-  const fav = useNest((s) => s.favorites.includes(org.id));
-  const toggle = useNest((s) => s.toggleFavorite);
-  const tag = events.find((e) => e.organizationId === org.id)?.category ?? org.categories[0] ?? org.type;
+function OrgCard({ org, events }: { org: OrgResult; events: EventItem[] }) {
+  const toast = useToast();
+  const signedIn = useNest((s) => !!s.user);
+  const eventCats = useNest((s) => s.taxonomy.event_category);
+  const orgCats = useNest((s) => s.taxonomy.org_category);
+  const orgTypes = useNest((s) => s.taxonomy.org_type);
+  // the heart follows / unfollows the organization
+  const [fav, setFav] = useState(!!org.following);
+  const [busy, setBusy] = useState(false);
+  useEffect(() => {
+    void loadTaxonomy("org_category");
+    void loadTaxonomy("org_type");
+  }, []);
+  const toggle = async () => {
+    if (!signedIn) return toast("Sign in to follow organizations", "info");
+    if (busy) return;
+    setBusy(true);
+    setFav(!fav);
+    try {
+      const r = fav ? await api.social.unfollowOrg(org.id) : await api.social.followOrg(org.id);
+      setFav(r.state !== "none");
+    } catch (e) {
+      setFav(fav);
+      toast(errorMessage(e), "error");
+    } finally {
+      setBusy(false);
+    }
+  };
+  const evCat = events.find((e) => e.organizationId === org.id)?.category;
+  const typeLabel = categoryLabel(orgTypes, org.type);
+  const catLabel = org.categories[0] ? categoryLabel(orgCats, org.categories[0]) : typeLabel;
+  const tag = evCat ? categoryLabel(eventCats, evCat) : catLabel;
   return (
     <Link href={`/organizations/${org.id}`} className="group flex w-[250px] flex-col overflow-hidden rounded-[20px] bg-surface-2 transition hover:-translate-y-0.5">
       <div className="relative h-[110px] w-full">
@@ -295,7 +378,7 @@ function OrgCard({ org, events }: { org: Organization; events: EventItem[] }) {
           type="button"
           onClick={(e) => {
             e.preventDefault();
-            toggle(org.id);
+            void toggle();
           }}
           className={cn(
             "absolute right-2.5 top-2.5 grid h-8 w-8 place-items-center rounded-full border border-white/30 bg-black/30 backdrop-blur transition",
@@ -307,9 +390,9 @@ function OrgCard({ org, events }: { org: Organization; events: EventItem[] }) {
         </button>
       </div>
       <div className="flex flex-col gap-1 px-3 pb-3 pt-3">
-        <p className="text-[15px] font-semibold text-text">{org.name}{org.type === "Promoter" ? "" : " Organizer"}</p>
+        <p className="text-[15px] font-semibold text-text">{org.name}{org.type.toLowerCase() === "promoter" ? "" : " Organizer"}</p>
         <p className="text-[10px] text-muted">
-          {org.categories[0] ?? org.type} · {org.followers ?? "0"} followers
+          {catLabel} · {org.followers ?? "0"} followers
         </p>
         <div className="mt-1 flex items-center justify-between">
           <span className="flex items-center gap-2">

@@ -19,7 +19,7 @@ export function QrCanvas({ value, size = 180, className }: { value: string; size
       errorCorrectionLevel: "M",
     }).catch(() => {});
   }, [value, size]);
-  return <canvas ref={ref} width={size} height={size} className={className} aria-label={`QR code ${value}`} />;
+  return <canvas ref={ref} width={size} height={size} className={className} aria-label="QR code" />;
 }
 
 /**

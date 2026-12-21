@@ -2,17 +2,23 @@
 
 import Link from "next/link";
 import { useState } from "react";
+import { api, errorMessage, fromCents } from "@/lib/api";
+import { trackingFromApi } from "@/lib/api/mappers";
+import type { TrackingLinkDto } from "@/lib/api/types";
 import { compact, money } from "@/lib/data";
-import { conversion, eventLinks } from "@/lib/marketing";
+import { conversion } from "@/lib/marketing";
 import type { EventItem } from "@/lib/types";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/form";
 import { IconChevronRight, IconPlus, IconSearch } from "@/components/ui/icons";
-import { OpsPage, OpsTitle } from "../_lib/ops-ui";
+import { useToast } from "@/components/ui/toast";
+import { useLoad, usePaged } from "../_lib/event-ops";
+import { LoadMore, LoadState, OpsPage, OpsTitle } from "../_lib/ops-ui";
 import { EventMiniCard, MiniStat, SourceIcon } from "../_lib/marketing-ui";
 import { ChoicePills } from "../../new/_lib/wizard-ui";
 
 type Range = "7" | "30" | "90" | "all";
+type Totals = { clicks: number; sales: number; revenue: number };
 
 /** Figma "Tracking Link": event totals, search, date filter, All Tracking Links → Create Link. */
 export function TrackingLinks({ id }: { id: string }) {
@@ -20,28 +26,38 @@ export function TrackingLinks({ id }: { id: string }) {
 }
 
 function List({ event }: { event: EventItem }) {
+  const toast = useToast();
   const [q, setQ] = useState("");
   const [range, setRange] = useState<Range>("all");
-  const [now] = useState(() => Date.now());
   const base = `/organizer/events/${event.id}/tracking-links`;
-  const all = eventLinks(event);
-  const cutoff = range === "all" ? 0 : now - Number(range) * 24 * 3600_000;
-  const links = all.filter(
-    (l) =>
-      (!q.trim() || `${l.name} ${l.source}`.toLowerCase().includes(q.trim().toLowerCase())) &&
-      new Date(l.lastActivity ?? l.createdAt).getTime() >= cutoff,
+  // GET /organizations/:orgId/tracking-links?eventId=… (lifetime totals)
+  const list = usePaged<TrackingLinkDto>(`${event.organizationId}:${event.id}`, (page) =>
+    api.trackingLinks.list(event.organizationId, { eventId: event.id, sort: "recent", page, limit: 100 }),
   );
-  const t = links.reduce((a, l) => ({ clicks: a.clicks + l.clicks, sales: a.sales + l.sales, revenue: a.revenue + l.revenue }), { clicks: 0, sales: 0, revenue: 0 });
+  const all = list.items.map(trackingFromApi);
+  // 7D / 30D / 90D: GET /tracking-links/:id?period=… per link (period totals)
+  const ids = all.map((l) => l.id).join(",");
+  const period = useLoad<Record<string, Totals>>(range !== "all" && ids ? `${range}:${ids}` : null, async () => {
+    const rows = await Promise.all(all.map((l) => api.trackingLinks.performance(l.id, `${range}d` as "7d" | "30d" | "90d")));
+    return Object.fromEntries(rows.map((r) => [r.id, { clicks: r.periodStats.clicks, sales: r.periodStats.orders, revenue: fromCents(r.periodStats.grossSales) }]));
+  });
+  const statsOf = (l: (typeof all)[number]): Totals => (range === "all" ? l : (period.data?.[l.id] ?? { clicks: 0, sales: 0, revenue: 0 }));
+  const links = all.filter((l) => !q.trim() || `${l.name} ${l.source}`.toLowerCase().includes(q.trim().toLowerCase()));
+  const t = links.reduce((a, l) => {
+    const s = statsOf(l);
+    return { clicks: a.clicks + s.clicks, sales: a.sales + s.sales, revenue: a.revenue + s.revenue };
+  }, { clicks: 0, sales: 0, revenue: 0 });
+  const periodLoading = range !== "all" && period.loading;
 
   return (
     <div className="flex flex-col gap-6">
       <OpsTitle event={event}>Tracking Links</OpsTitle>
       <EventMiniCard event={event} />
       <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
-        <MiniStat label="Clicks" value={compact(t.clicks)} />
-        <MiniStat label="Sales" value={t.sales} />
-        <MiniStat label="Revenue" value={money(t.revenue)} />
-        <MiniStat label="Conversion" value={conversion(t.sales, t.clicks)} />
+        <MiniStat label="Clicks" value={periodLoading ? "…" : compact(t.clicks)} />
+        <MiniStat label="Sales" value={periodLoading ? "…" : t.sales} />
+        <MiniStat label="Revenue" value={periodLoading ? "…" : money(t.revenue)} />
+        <MiniStat label="Conversion" value={periodLoading ? "…" : conversion(t.sales, t.clicks)} />
       </div>
 
       <div className="flex flex-col gap-3 md:flex-row md:items-center">
@@ -69,11 +85,15 @@ function List({ event }: { event: EventItem }) {
         </Button>
       </div>
 
-      {links.length === 0 ? (
+      {list.loading || (list.error && !all.length) ? (
+        <LoadState loading={list.loading} error={list.error} onRetry={list.reload} />
+      ) : links.length === 0 ? (
         <p className="rounded-[24px] bg-surface-2 px-6 py-6 text-sm text-dim">{all.length ? "No links match your filters." : "No tracking links yet."}</p>
       ) : (
         <ul className="grid grid-cols-1 gap-3 md:grid-cols-2">
-          {links.map((l) => (
+          {links.map((l) => {
+            const s = statsOf(l);
+            return (
             <li key={l.id}>
               <Link href={`${base}/${l.id}`} className="flex flex-col gap-4 rounded-[24px] bg-surface-2 px-5 py-4 transition hover:bg-surface-3/40">
                 <div className="flex items-center gap-3">
@@ -82,21 +102,26 @@ function List({ event }: { event: EventItem }) {
                   </span>
                   <span className="flex min-w-0 flex-1 flex-col">
                     <span className="truncate text-[16px] font-semibold text-text">{l.name}</span>
-                    <span className="text-xs text-dim">{l.source}</span>
+                    <span className="text-xs text-dim">
+                      {l.source}
+                      {!l.active && " · Inactive"}
+                    </span>
                   </span>
                   <IconChevronRight size={18} className="shrink-0 text-text" />
                 </div>
                 <div className="grid grid-cols-4 gap-2 text-center">
-                  <Stat label="Clicks" value={compact(l.clicks)} />
-                  <Stat label="Sales" value={String(l.sales)} />
-                  <Stat label="Revenue" value={money(l.revenue).replace(/\.00$/, "")} />
-                  <Stat label="Conv." value={conversion(l.sales, l.clicks)} />
+                  <Stat label="Clicks" value={periodLoading ? "…" : compact(s.clicks)} />
+                  <Stat label="Sales" value={periodLoading ? "…" : String(s.sales)} />
+                  <Stat label="Revenue" value={periodLoading ? "…" : money(s.revenue).replace(/\.00$/, "")} />
+                  <Stat label="Conv." value={periodLoading ? "…" : conversion(s.sales, s.clicks)} />
                 </div>
               </Link>
             </li>
-          ))}
+            );
+          })}
         </ul>
       )}
+      <LoadMore show={list.hasMore && !list.loading} loading={list.loadingMore} onClick={() => list.loadMore().catch((e) => toast(errorMessage(e), "error"))} />
     </div>
   );
 }

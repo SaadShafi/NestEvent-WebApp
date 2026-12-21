@@ -2,12 +2,19 @@
 
 import Image from "next/image";
 import Link from "next/link";
-import { AVATARS, formatEventDate, money } from "@/lib/data";
+import { useState } from "react";
+import { errorMessage } from "@/lib/api";
+import { formatEventDate, money } from "@/lib/data";
+import { categoryLabel, toggleFavoriteApi } from "@/lib/event-sync";
 import { useNest } from "@/lib/store";
 import type { EventItem } from "@/lib/types";
 import { cn } from "@/lib/utils";
 import { IconCalendar, IconHeart } from "./icons";
 import { AvatarGroup } from "./primitives";
+import { useToast } from "./toast";
+
+/** Generic guest faces next to the guest count (the list API doesn't return attendee avatars). */
+const GUEST_FACES = ["/images/avatars/a1.png", "/images/avatars/a2.png", "/images/avatars/a3.png", "/images/avatars/a4.png"];
 
 export function EventCard({
   event,
@@ -21,7 +28,22 @@ export function EventCard({
   compact?: boolean;
 }) {
   const fav = useNest((s) => s.favorites.includes(event.id));
-  const toggle = useNest((s) => s.toggleFavorite);
+  const signedIn = useNest((s) => !!s.user);
+  const categories = useNest((s) => s.taxonomy.event_category);
+  const toast = useToast();
+  const [busy, setBusy] = useState(false);
+  const toggle = async () => {
+    if (!signedIn) return toast("Sign in to save events to your favorites", "info");
+    if (busy) return;
+    setBusy(true);
+    try {
+      await toggleFavoriteApi(event.id);
+    } catch (err) {
+      toast(errorMessage(err), "error");
+    } finally {
+      setBusy(false);
+    }
+  };
   return (
     <Link
       href={href ?? `/events/${event.id}`}
@@ -43,7 +65,7 @@ export function EventCard({
           type="button"
           onClick={(e) => {
             e.preventDefault();
-            toggle(event.id);
+            void toggle();
           }}
           className={cn(
             "absolute right-4 top-4 grid h-10 w-10 place-items-center rounded-full border border-white/30 bg-black/30 backdrop-blur transition",
@@ -53,11 +75,11 @@ export function EventCard({
         >
           <IconHeart size={18} filled={fav} />
         </button>
-        <span className="absolute bottom-3 left-4 rounded-full bg-black/60 px-3 py-1 text-xs text-text backdrop-blur">{event.category}</span>
+        <span className="absolute bottom-3 left-4 rounded-full bg-black/60 px-3 py-1 text-xs text-text backdrop-blur">{categoryLabel(categories, event.category)}</span>
       </div>
       <div className="flex flex-col gap-2 px-4 pb-4 pt-1">
         <div className="flex items-center gap-2">
-          <AvatarGroup srcs={AVATARS} size={26} />
+          <AvatarGroup srcs={event.guests > 0 ? GUEST_FACES.slice(0, Math.min(4, event.guests)) : []} size={26} />
           <span className="text-xs text-muted">{event.guests} + Guests</span>
         </div>
         <p className={cn("line-clamp-1 font-medium text-text", compact ? "text-[15px]" : "text-[17px]")}>{event.title}</p>

@@ -1,19 +1,19 @@
 "use client";
 
 import { useRouter } from "next/navigation";
-import { useState } from "react";
-import { useWallet } from "@/lib/wallet-store";
+import { useEffect, useState } from "react";
+import { api } from "@/lib/api";
 import { FlowPage } from "@/components/shell/flow-layout";
 import { Button } from "@/components/ui/button";
 import { DisplayTitle } from "@/components/ui/primitives";
 import { cn } from "@/lib/utils";
-import { BrandIcon, WalletReady } from "../_components/wallet-ui";
+import { BrandIcon, PAY_METHODS, WalletLoading, WalletReady, type PayMethod } from "../_components/wallet-ui";
 
 export default function SelectCardPage() {
   return (
     <FlowPage title="Back" backHref="/organizer/wallet" width="sm">
       <div className="flex flex-col gap-7">
-        <DisplayTitle sub="Choose how you want to fund your wallet.">Select Card</DisplayTitle>
+        <DisplayTitle sub="Choose how you want to fund your marketing balance.">Select Card</DisplayTitle>
         <WalletReady>
           <SelectCard />
         </WalletReady>
@@ -24,13 +24,29 @@ export default function SelectCardPage() {
 
 function SelectCard() {
   const router = useRouter();
-  const cards = useWallet((s) => s.cards);
-  const [selected, setSelected] = useState(cards[0]?.id ?? "");
+  const [methods, setMethods] = useState<PayMethod[] | null>(null);
+  const [enabled, setEnabled] = useState(true);
+  const [selected, setSelected] = useState("card");
+
+  useEffect(() => {
+    api.payments
+      .config()
+      .then((c) => {
+        setEnabled(c.enabled);
+        setMethods([...c.paymentMethods, ...c.wallets].map((m) => PAY_METHODS[m]).filter(Boolean));
+      })
+      .catch(() => {
+        setEnabled(false);
+        setMethods([PAY_METHODS.card]);
+      });
+  }, []);
+
+  if (!methods) return <WalletLoading />;
 
   return (
     <div className="flex flex-col gap-6">
       <div className="flex flex-col gap-3" role="radiogroup" aria-label="Payment method">
-        {cards.map((m) => {
+        {methods.map((m) => {
           const active = m.id === selected;
           return (
             <button
@@ -49,7 +65,6 @@ function SelectCard() {
               </span>
               <span className="min-w-0 flex-1">
                 <span className="block truncate text-[15px] font-semibold text-text">{m.label}</span>
-                {m.last4 && <span className="block truncate text-xs text-dim">**** **** **** {m.last4}</span>}
               </span>
               {m.fee && <span className="hidden shrink-0 text-xs text-dim min-[380px]:inline">{m.fee}</span>}
               <span
@@ -65,11 +80,12 @@ function SelectCard() {
           );
         })}
       </div>
+      {!enabled && <p className="text-center text-sm text-dim">Card payments aren&apos;t available right now. Please try again later.</p>}
       <Button
         variant="white"
         size="lg"
         block
-        disabled={!selected}
+        disabled={!selected || !enabled}
         onClick={() => router.push(`/organizer/wallet/deposit?method=${encodeURIComponent(selected)}`)}
       >
         Continue

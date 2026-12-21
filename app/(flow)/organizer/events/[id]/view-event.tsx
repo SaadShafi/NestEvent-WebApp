@@ -2,23 +2,30 @@
 
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { useState, type ReactNode } from "react";
+import { useEffect, useState, type ReactNode } from "react";
+import { api, errorMessage, fromCents, isApiError, type Dto } from "@/lib/api";
+import { eventFromApi, ticketTypeFromApi, ticketTypeToApi } from "@/lib/api/mappers";
+import { money } from "@/lib/data";
 import { useNest } from "@/lib/store";
 import { eventRole } from "@/lib/team-role";
 import type { EventItem, TicketType } from "@/lib/types";
 import { Button } from "@/components/ui/button";
 import { FlowPage } from "@/components/shell/flow-layout";
-import { Modal } from "@/components/ui/primitives";
+import { Textarea } from "@/components/ui/form";
+import { Modal, Spinner } from "@/components/ui/primitives";
 import { useToast } from "@/components/ui/toast";
 import {
   IconAnalytics,
   IconCalendar,
   IconChevronRight,
+  IconClose,
   IconEdit,
+  IconEyeOff,
   IconLink,
   IconPromo,
   IconTrash,
 } from "@/components/ui/icons";
+import { openEventInWizard } from "../new/_lib/sync";
 import { EventHero, EventOverview, HeroPill } from "../../_components/event-overview";
 import { TicketEditorModal } from "../../_components/ticket-editor-modal";
 import { useEventOps } from "./_lib/event-ops";
@@ -45,30 +52,71 @@ function LinkRow({ href, icon, title, sub, badge }: { href: string; icon: ReactN
 }
 
 
+const PREVIEW_ROWS: { key: keyof Dto.CancellationPreviewDto; label: string; money?: boolean }[] = [
+  { key: "affectedOrders", label: "Affected orders" },
+  { key: "paidTotal", label: "Paid by guests", money: true },
+  { key: "refundableOutstanding", label: "To be refunded", money: true },
+  { key: "doorCollected", label: "Collected at the door", money: true },
+  { key: "freeRegistrations", label: "Free registrations / RSVPs" },
+  { key: "organizerProcessingCost", label: "Processing cost you cover", money: true },
+];
+
+/** Refreshes one event from GET /events/:id into the store; resolves "missing" on 403/404. */
+async function loadEvent(id: string) {
+  const dto = await api.events.get(id);
+  useNest.getState().upsertEvents([eventFromApi(dto)]);
+  return dto;
+}
+
 export function ViewEvent({ id }: { id: string }) {
   const router = useRouter();
   const toast = useToast();
   const hydrated = useNest((s) => s.hydrated);
   const event = useNest((s) => s.events.find((e) => e.id === id));
-  const setDraft = useNest((s) => s.setDraft);
-  const deleteEvent = useNest((s) => s.deleteEvent);
-  const updateEvent = useNest((s) => s.updateEvent);
-  const organizations = useNest((s) => s.organizations);
-  const user = useNest((s) => s.user);
+  // re-render when GET /organizations/me lands: the role decides between the full and Door Manager view
+  useNest((s) => s.myOrgs);
   const { refunds } = useEventOps(event);
   const pendingRefunds = refunds.filter((r) => r.status === "pending").length;
 
+  const [loading, setLoading] = useState(true);
+  const [missing, setMissing] = useState(false);
+  const [sold, setSold] = useState<number | null>(null);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [editing, setEditing] = useState<TicketType | null>(null);
+  const [busy, setBusy] = useState<"edit" | "delete" | "unpublish" | "cancel" | null>(null);
+  const [cancelOpen, setCancelOpen] = useState(false);
+  const [preview, setPreview] = useState<Dto.CancellationPreviewDto | null>(null);
+  const [reason, setReason] = useState("");
 
-  if (!hydrated) {
+  useEffect(() => {
+    let alive = true;
+    loadEvent(id)
+      .then(() => {
+        // tickets sold + RSVPs (all channels) for the attendee count
+        api.doorSales
+          .summary(id)
+          .then((s) => alive && setSold((s.total?.tickets ?? 0) + (s.rsvp?.tickets ?? 0)))
+          .catch(() => {});
+      })
+      .catch((e) => {
+        if (!alive) return;
+        if (isApiError(e) && (e.status === 404 || e.status === 403)) setMissing(true);
+        else toast(errorMessage(e), "error");
+      })
+      .finally(() => alive && setLoading(false));
+    return () => {
+      alive = false;
+    };
+  }, [id, toast]);
+
+  if (!hydrated || (loading && !event)) {
     return (
       <FlowPage title="Back" backHref="/organizer/events" width="xl">
-        <p className="text-dim">Loading…</p>
+        <Spinner />
       </FlowPage>
     );
   }
-  if (!event) {
+  if (!event || missing) {
     return (
       <FlowPage title="Back" backHref="/organizer/events" width="xl">
         <div className="flex flex-col items-start gap-4">
@@ -82,17 +130,110 @@ export function ViewEvent({ id }: { id: string }) {
   }
 
   // Figma "View Event - Door Manager": event info + Ticket Scanner only
-  if (eventRole(event, organizations, user) === "Door Manager") return <DoorManagerView event={event} />;
+  if (eventRole(event) === "Door Manager") return <DoorManagerView event={event} />;
 
-  const onEdit = () => {
-    setDraft({ ...event, step: 1 });
-    router.push("/organizer/events/new/details");
+  const status = event.apiStatus ?? (event.status === "draft" ? "draft" : "published");
+  const isDraft = status === "draft";
+  const canUnpublish = status === "published" || status === "pending_review";
+  const canCancel = status === "published" || status === "pending_review" || status === "suspended";
+  const shown = { ...event, guests: Math.max(event.guests, sold ?? 0) };
+
+  const onEdit = async () => {
+    setBusy("edit");
+    try {
+      await openEventInWizard(event.id);
+      router.push("/organizer/events/new/details");
+    } catch (e) {
+      toast(errorMessage(e), "error");
+      setBusy(null);
+    }
   };
-  const onDelete = () => {
-    deleteEvent(event.id);
-    setConfirmDelete(false);
-    toast("Event deleted", "success");
-    router.push("/organizer/events");
+
+  const openCancel = async () => {
+    setBusy("cancel");
+    try {
+      setPreview(await api.events.cancellationPreview(event.id));
+      setReason("");
+      setCancelOpen(true);
+    } catch (e) {
+      toast(errorMessage(e), "error");
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  /** DELETE /events/:id works for empty drafts only; anything with orders has to be cancelled. */
+  const onDelete = async () => {
+    setBusy("delete");
+    try {
+      await api.events.remove(event.id);
+      useNest.setState((s) => ({ events: s.events.filter((e) => e.id !== event.id) }));
+      setConfirmDelete(false);
+      toast("Event deleted", "success");
+      router.push("/organizer/events");
+    } catch (e) {
+      setBusy(null);
+      setConfirmDelete(false);
+      if (isApiError(e, "EVENT_NOT_DELETABLE") || isApiError(e, "EVENT_HAS_ORDERS")) {
+        toast("This event has orders, so it can't be deleted. Cancel it instead.", "error");
+        if (canCancel) void openCancel();
+      } else toast(errorMessage(e), "error");
+    }
+  };
+
+  const onUnpublish = async () => {
+    setBusy("unpublish");
+    try {
+      const ev = await api.events.unpublish(event.id);
+      useNest.getState().upsertEvents([eventFromApi(ev)]);
+      toast(status === "pending_review" ? "Review request withdrawn" : "Event moved back to drafts", "success");
+    } catch (e) {
+      toast(isApiError(e, "HAS_SALES") ? "This event already has sales or RSVPs. Cancel it instead." : errorMessage(e), "error");
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const onCancel = async () => {
+    setBusy("cancel");
+    try {
+      const ev = await api.events.cancel(event.id, { reason: reason.trim() || undefined, confirm: true });
+      useNest.getState().upsertEvents([eventFromApi(ev)]);
+      setCancelOpen(false);
+      const st = await api.events.cancellationStatus(event.id).catch(() => null);
+      toast(
+        st && st.total > 0
+          ? `Event cancelled. ${st.total} refund${st.total === 1 ? "" : "s"} ${st.status === "settled" ? "settled" : "in progress"}.`
+          : "Event cancelled",
+        "success",
+      );
+    } catch (e) {
+      toast(errorMessage(e), "error");
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  /** PATCH /events/:id/ticket-types/:ttId (works for drafts and published events). */
+  const saveTicket = async (t: TicketType) => {
+    const full = ticketTypeToApi(t, event.timezone);
+    try {
+      const res = await api.events.updateTicketType(event.id, t.id, {
+        name: full.name,
+        price: full.price,
+        quantity: full.quantity,
+        minPerOrder: full.minPerOrder,
+        maxPerOrder: full.maxPerOrder,
+        ageRestriction: full.ageRestriction,
+      });
+      const next = ticketTypeFromApi(res, event.timezone);
+      useNest.getState().upsertEvents([{ ...event, ticketTypes: event.ticketTypes.map((x) => (x.id === t.id ? next : x)) }]);
+      setEditing(null);
+      toast("Ticket type updated", "success");
+      void loadEvent(event.id).catch(() => {});
+    } catch (e) {
+      toast(errorMessage(e), "error");
+    }
   };
 
   return (
@@ -103,12 +244,26 @@ export function ViewEvent({ id }: { id: string }) {
           poster={event.flyer ?? event.cover}
           actions={
             <>
-              <HeroPill onClick={onEdit} icon={<IconEdit size={13} />}>
-                Edit
-              </HeroPill>
-              <HeroPill onClick={() => setConfirmDelete(true)} tone="danger" icon={<IconTrash size={13} />}>
-                Delete
-              </HeroPill>
+              {status !== "cancelled" && status !== "completed" && (
+                <HeroPill onClick={() => void onEdit()} icon={busy === "edit" ? <Spinner className="h-3 w-3" /> : <IconEdit size={13} />}>
+                  Edit
+                </HeroPill>
+              )}
+              {canUnpublish && (
+                <HeroPill onClick={() => void onUnpublish()} icon={busy === "unpublish" ? <Spinner className="h-3 w-3" /> : <IconEyeOff size={13} />}>
+                  {status === "pending_review" ? "Withdraw" : "Unpublish"}
+                </HeroPill>
+              )}
+              {isDraft && (
+                <HeroPill onClick={() => setConfirmDelete(true)} tone="danger" icon={<IconTrash size={13} />}>
+                  Delete
+                </HeroPill>
+              )}
+              {canCancel && (
+                <HeroPill onClick={() => void openCancel()} tone="danger" icon={busy === "cancel" ? <Spinner className="h-3 w-3" /> : <IconClose size={11} />}>
+                  Cancel
+                </HeroPill>
+              )}
             </>
           }
           cta={
@@ -118,10 +273,15 @@ export function ViewEvent({ id }: { id: string }) {
           }
         />
 
+        {status === "pending_review" && (
+          <p className="rounded-[20px] bg-accent/10 px-5 py-3 text-sm text-muted">This event is in review. It goes live as soon as it is approved.</p>
+        )}
+        {status === "cancelled" && <p className="rounded-[20px] bg-danger/10 px-5 py-3 text-sm text-danger">This event was cancelled.</p>}
+
         <EventOverview
-          event={event}
+          event={shown}
           detailsLabel="Event Details"
-          onEditTicket={(t) => setEditing(t)}
+          onEditTicket={status === "cancelled" ? undefined : (t) => setEditing(t)}
           rightExtra={
             <div className="flex flex-col gap-4">
               <Button
@@ -203,8 +363,33 @@ export function ViewEvent({ id }: { id: string }) {
           <Button variant="ghost" onClick={() => setConfirmDelete(false)}>
             Cancel
           </Button>
-          <Button variant="danger" onClick={onDelete} icon={<IconTrash size={16} />}>
+          <Button variant="danger" onClick={() => void onDelete()} loading={busy === "delete"} icon={<IconTrash size={16} />}>
             Delete Event
+          </Button>
+        </div>
+      </Modal>
+
+      <Modal open={cancelOpen} onClose={() => setCancelOpen(false)} title="Cancel event?">
+        <p className="text-sm text-muted">
+          Sales and scanning stop for <span className="font-semibold text-text">{event.title}</span> and every paid order is refunded.
+        </p>
+        {preview && (
+          <dl className="mt-4 flex flex-col gap-2 rounded-[20px] bg-surface px-4 py-3 text-sm">
+            {PREVIEW_ROWS.map((r) => (
+              <div key={r.key} className="flex justify-between gap-4">
+                <dt className="text-muted">{r.label}</dt>
+                <dd className="text-text">{r.money ? money(fromCents(Number(preview[r.key]) || 0)) : Number(preview[r.key]) || 0}</dd>
+              </div>
+            ))}
+          </dl>
+        )}
+        <Textarea className="mt-4" value={reason} onChange={(e) => setReason(e.target.value)} max={500} placeholder="Reason shown to guests (optional)" />
+        <div className="mt-6 flex justify-end gap-3">
+          <Button variant="ghost" onClick={() => setCancelOpen(false)}>
+            Keep event
+          </Button>
+          <Button variant="danger" onClick={() => void onCancel()} loading={busy === "cancel"} icon={<IconClose size={14} />}>
+            Cancel Event
           </Button>
         </div>
       </Modal>
@@ -212,14 +397,7 @@ export function ViewEvent({ id }: { id: string }) {
       <TicketEditorModal
         ticket={editing}
         onClose={() => setEditing(null)}
-        onSave={(t) => {
-          updateEvent(event.id, {
-            ticketTypes: event.ticketTypes.map((x) => (x.id === t.id ? t : x)),
-            price: event.ticketTypes[0]?.id === t.id ? t.price : event.price,
-          });
-          setEditing(null);
-          toast("Ticket type updated", "success");
-        }}
+        onSave={saveTicket}
       />
     </FlowPage>
   );

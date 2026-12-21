@@ -1,18 +1,19 @@
 "use client";
 
 import { useRouter } from "next/navigation";
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { FlowPage } from "@/components/shell/flow-layout";
 import { Button } from "@/components/ui/button";
 import { Field, Input, Textarea, Toggle } from "@/components/ui/form";
 import { IconInstagram, IconSnapchat, IconX, IconYoutube } from "@/components/ui/icons";
 import { LocationInput } from "@/components/ui/location-input";
-import { DisplayTitle } from "@/components/ui/primitives";
+import { DisplayTitle, Spinner } from "@/components/ui/primitives";
 import { useToast } from "@/components/ui/toast";
 import { MediaThumb, PhotoGuidelineTile } from "@/components/ui/uploader";
+import { errorMessage, type Dto } from "@/lib/api";
 import { useNest } from "@/lib/store";
 import type { LocationValue, SocialLinks, User } from "@/lib/types";
-import { uploadFiles } from "@/lib/utils";
+import { displayNameError, displayNameSaveError, loadMe, saveProfile, uploadAvatar } from "@/app/onboarding/_lib/profile";
 
 type SocialKey = keyof SocialLinks;
 
@@ -24,21 +25,42 @@ const SOCIALS: { key: SocialKey; label: string; icon: React.ReactNode; bg: strin
 ];
 
 export default function EditProfilePage() {
+  const userId = useNest((s) => s.user?.id);
+  const [me, setMeDto] = useState<Dto.MeDto | null | undefined>(undefined);
+
+  // fresh profile (display name / socials) before editing
+  useEffect(() => {
+    if (!userId) return;
+    let cancelled = false;
+    loadMe()
+      .then((m) => !cancelled && setMeDto(m))
+      .catch(() => !cancelled && setMeDto(null));
+    return () => {
+      cancelled = true;
+    };
+  }, [userId]);
+
   const user = useNest((s) => s.user);
   return (
     <FlowPage title="Back" backHref="/account" width="sm">
-      {user && <EditForm key={user.id} user={user} />}
+      {user && me !== undefined ? (
+        <EditForm key={user.id} user={user} me={me} />
+      ) : (
+        <div className="grid place-items-center py-16">
+          <Spinner />
+        </div>
+      )}
     </FlowPage>
   );
 }
 
-function EditForm({ user }: { user: User }) {
+function EditForm({ user, me }: { user: User; me: Dto.MeDto | null }) {
   const router = useRouter();
   const toast = useToast();
-  const updateUser = useNest((s) => s.updateUser);
 
   const [avatar, setAvatar] = useState<string | undefined>(user.avatar);
-  const [name, setName] = useState(`${user.firstName} ${user.lastName}`.trim());
+  const [name, setName] = useState(me?.displayName || `${user.firstName} ${user.lastName}`.trim());
+  const [nameError, setNameError] = useState<string>();
   const [bio, setBio] = useState(user.bio ?? "");
   const [social, setSocial] = useState<SocialLinks>(user.social ?? {});
   const [enabled, setEnabled] = useState<Record<SocialKey, boolean>>({
@@ -60,48 +82,47 @@ function EditForm({ user }: { user: User }) {
     if (!list?.length) return;
     setBusy(true);
     try {
-      const [f] = await uploadFiles(list);
-      if (f) {
-        setAvatar(f.url);
-        toast("Photo uploaded", "success");
-      }
+      const f = await uploadAvatar(list[0]);
+      setAvatar(f.url);
+      toast("Photo uploaded", "success");
     } catch (e) {
-      toast(e instanceof Error ? e.message : "Upload failed", "error");
+      toast(errorMessage(e, "Upload failed"), "error");
     } finally {
       setBusy(false);
       if (fileRef.current) fileRef.current.value = "";
     }
   };
 
-  const save = () => {
+  const save = async () => {
     const trimmed = name.trim();
     if (!trimmed) {
+      setNameError("Display name is required");
       toast("Display name is required", "error");
       return;
     }
     setSaving(true);
-    const [firstName, ...rest] = trimmed.split(/\s+/);
+    const err = await displayNameError(trimmed, me?.displayName);
+    if (err) {
+      setNameError(err);
+      setSaving(false);
+      return;
+    }
+    setNameError(undefined);
     const links: SocialLinks = {};
     (Object.keys(enabled) as SocialKey[]).forEach((k) => {
       if (enabled[k] && social[k]?.trim()) links[k] = social[k]!.trim();
     });
-    updateUser({
-      firstName,
-      lastName: rest.join(" "),
-      bio,
-      avatar,
-      social: links,
-      location: {
-        address: location?.address || [city, country].filter(Boolean).join(", "),
-        lat: location?.lat,
-        lng: location?.lng,
-        city: city || location?.city,
-        country: country || location?.country,
-        zipcode: zip || location?.zipcode,
-      },
-    });
-    toast("Profile updated", "success");
-    router.push("/account");
+    try {
+      await saveProfile(me, { displayName: trimmed, bio, avatar: avatar ?? "", socials: links, location, city, country, zipcode: zip });
+      toast("Profile updated", "success");
+      router.push("/account");
+    } catch (e) {
+      const ne = displayNameSaveError(e);
+      if (ne) setNameError(ne);
+      else toast(errorMessage(e), "error");
+    } finally {
+      setSaving(false);
+    }
   };
 
   return (
@@ -128,8 +149,8 @@ function EditForm({ user }: { user: User }) {
       </div>
 
       <div className="mt-6 flex flex-col gap-5">
-        <Field label="Display Name">
-          <Input value={name} onChange={(e) => setName(e.target.value)} placeholder="Enter" />
+        <Field label="Display Name" error={nameError}>
+          <Input value={name} onChange={(e) => setName(e.target.value)} placeholder="Enter" invalid={!!nameError} />
         </Field>
         <Field label="Bio">
           <Textarea value={bio} onChange={(e) => setBio(e.target.value)} placeholder="Write A Bio" max={200} />
@@ -191,7 +212,7 @@ function EditForm({ user }: { user: User }) {
           <Input value={zip} onChange={(e) => setZip(e.target.value)} placeholder="Enter" inputMode="numeric" />
         </Field>
 
-        <Button variant="white" block className="mt-4" onClick={save} loading={saving}>
+        <Button variant="white" block className="mt-4" onClick={save} loading={saving} disabled={busy}>
           Save &amp; Continue
         </Button>
       </div>

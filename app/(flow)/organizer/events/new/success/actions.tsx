@@ -1,17 +1,13 @@
 "use client";
 
 import { useSearchParams } from "next/navigation";
-import { useNest } from "@/lib/store";
 import { Button } from "@/components/ui/button";
 
 export function EventSuccessActions() {
-  const params = useSearchParams();
-  const id = params.get("id");
-  const latest = useNest((s) => s.events.find((e) => e.ownerId === "me")?.id);
-  const target = id ?? latest;
+  const id = useSearchParams().get("id");
   return (
     <>
-      <Button variant="white" size="lg" href={target ? `/organizer/events/${target}` : "/organizer/events"}>
+      <Button variant="white" size="lg" href={id ? `/organizer/events/${id}` : "/organizer/events"}>
         View Event
       </Button>
       <Button variant="primary" size="lg" href="/organizer/events">

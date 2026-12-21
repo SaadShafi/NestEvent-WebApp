@@ -6,10 +6,22 @@ import { useEffect, useRef, useState } from "react";
 import { Avatar } from "@/components/ui/primitives";
 import { useToast } from "@/components/ui/toast";
 import { IconBookmark, IconComment, IconDots, IconHeart, IconShare } from "@/components/ui/icons";
+import { api, errorMessage } from "@/lib/api";
 import { compact, formatEventDate } from "@/lib/data";
 import { useNest } from "@/lib/store";
 import type { EventItem, Post } from "@/lib/types";
 import { cn, copyText, timeAgo } from "@/lib/utils";
+import { EditPostModal } from "./edit-post-modal";
+import {
+  recordShare,
+  removePosts,
+  setFollowState,
+  toggleFollowUser,
+  togglePostLike,
+  togglePostSave,
+  useEnsureEvent,
+  useFollowState,
+} from "./social-api";
 
 /** One full-height post: media, action column, author/caption overlay. Used by the Social feed and View Post. */
 export function Reel({
@@ -19,6 +31,7 @@ export function Reel({
   muted,
   onToggleMute,
   onReport,
+  onRemoved,
 }: {
   post: Post;
   index: number;
@@ -26,17 +39,19 @@ export function Reel({
   muted: boolean;
   onToggleMute: () => void;
   onReport: () => void;
+  /** Called after the post was deleted or its author blocked. */
+  onRemoved?: () => void;
 }) {
   const liked = useNest((s) => s.likedPosts.includes(post.id));
   const saved = useNest((s) => s.savedPosts.includes(post.id));
-  const isFollowing = useNest((s) => s.following.includes(post.authorId));
-  const toggleLike = useNest((s) => s.toggleLike);
-  const toggleSave = useNest((s) => s.toggleSave);
-  const toggleFollow = useNest((s) => s.toggleFollow);
+  const followState = useFollowState(post.authorId);
+  const isFollowing = followState === "following";
   const event = useNest((s) => (post.eventId ? s.events.find((e) => e.id === post.eventId) : undefined));
   const user = useNest((s) => s.user);
   const toast = useToast();
   const [menu, setMenu] = useState(false);
+  const [editing, setEditing] = useState(false);
+  const [followBusy, setFollowBusy] = useState(false);
   const [burst, setBurst] = useState(false);
   const [mediaIdx, setMediaIdx] = useState(0);
   const [expanded, setExpanded] = useState(false);
@@ -45,6 +60,7 @@ export function Reel({
   const lastTap = useRef(0);
   const isMe = post.authorId === user?.id;
   const media = post.media[mediaIdx] ?? post.media[0];
+  useEnsureEvent(post.eventId);
 
   useEffect(() => {
     if (!menu) return;
@@ -71,6 +87,7 @@ export function Reel({
     if (typeof navigator !== "undefined" && navigator.share) {
       try {
         await navigator.share({ title: post.title, text: post.caption, url });
+        recordShare(post.id);
         toast("Shared", "success");
         return;
       } catch {
@@ -78,6 +95,7 @@ export function Reel({
       }
     }
     const ok = await copyText(url);
+    if (ok) recordShare(post.id);
     toast(ok ? "Link copied to clipboard" : "Could not copy link", ok ? "success" : "error");
   };
 
@@ -86,7 +104,61 @@ export function Reel({
       setBurst(true);
       setTimeout(() => setBurst(false), 700);
     }
-    toggleLike(post.id);
+    togglePostLike(post.id).catch((e) => toast(errorMessage(e), "error"));
+  };
+
+  const save = async () => {
+    try {
+      const on = await togglePostSave(post.id);
+      toast(on ? "Post saved" : "Removed from saved", "success");
+    } catch (e) {
+      toast(errorMessage(e), "error");
+    }
+  };
+
+  const follow = async () => {
+    if (followBusy) return;
+    setFollowBusy(true);
+    try {
+      const r = await toggleFollowUser(post.authorId);
+      toast(
+        r.state === "following"
+          ? `Following ${post.authorName}`
+          : r.state === "requested"
+            ? `Follow request sent to ${post.authorName}`
+            : `Unfollowed ${post.authorName}`,
+        "success",
+      );
+    } catch (e) {
+      toast(errorMessage(e), "error");
+    } finally {
+      setFollowBusy(false);
+    }
+  };
+
+  const remove = async () => {
+    if (!window.confirm("Delete this post?")) return;
+    try {
+      await api.social.deletePost(post.id);
+      removePosts((p) => p.id === post.id);
+      toast("Post deleted", "success");
+      onRemoved?.();
+    } catch (e) {
+      toast(errorMessage(e), "error");
+    }
+  };
+
+  const block = async () => {
+    if (!window.confirm(`Block ${post.authorName}? You won't see each other's posts or messages.`)) return;
+    try {
+      await api.users.block(post.authorId);
+      setFollowState(post.authorId, "none");
+      removePosts((p) => p.authorId === post.authorId);
+      toast(`${post.authorName} blocked`, "success");
+      onRemoved?.();
+    } catch (e) {
+      toast(errorMessage(e), "error");
+    }
   };
 
   // Double-tap / double-click on the media = like.
@@ -198,12 +270,36 @@ export function Reel({
               type="button"
               onClick={() => {
                 setMenu(false);
-                toggleSave(post.id);
+                save();
               }}
               className="block w-full rounded-[10px] px-3 py-2 text-left text-sm text-text hover:bg-surface"
             >
               {saved ? "Unsave" : "Save"}
             </button>
+            {isMe && (
+              <>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMenu(false);
+                    setEditing(true);
+                  }}
+                  className="block w-full rounded-[10px] px-3 py-2 text-left text-sm text-text hover:bg-surface"
+                >
+                  Edit
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMenu(false);
+                    remove();
+                  }}
+                  className="block w-full rounded-[10px] px-3 py-2 text-left text-sm text-danger hover:bg-surface"
+                >
+                  Delete
+                </button>
+              </>
+            )}
             {!isMe && (
               <button
                 type="button"
@@ -214,6 +310,18 @@ export function Reel({
                 className="block w-full rounded-[10px] px-3 py-2 text-left text-sm text-danger hover:bg-surface"
               >
                 Report
+              </button>
+            )}
+            {!isMe && (
+              <button
+                type="button"
+                onClick={() => {
+                  setMenu(false);
+                  block();
+                }}
+                className="block w-full rounded-[10px] px-3 py-2 text-left text-sm text-danger hover:bg-surface"
+              >
+                Block user
               </button>
             )}
           </div>
@@ -236,12 +344,9 @@ export function Reel({
         </Link>
         <ActionButton label={compact(post.shares)} onClick={share} icon={<IconShare size={22} className="text-white" />} />
         <ActionButton
-          label={compact(post.saves + (saved ? 1 : 0))}
+          label={compact(post.saves)}
           active={saved}
-          onClick={() => {
-            toggleSave(post.id);
-            toast(saved ? "Removed from saved" : "Post saved", "success");
-          }}
+          onClick={save}
           icon={<IconBookmark size={22} filled={saved} className={saved ? "text-accent" : "text-white"} />}
         />
       </div>
@@ -262,16 +367,14 @@ export function Reel({
             {!isMe && (
               <button
                 type="button"
-                onClick={() => {
-                  toggleFollow(post.authorId);
-                  toast(isFollowing ? `Unfollowed ${post.authorName}` : `Following ${post.authorName}`, "success");
-                }}
+                onClick={follow}
+                disabled={followBusy}
                 className={cn(
                   "ml-2 h-7 rounded-full border px-4 text-xs font-semibold transition",
                   isFollowing ? "border-accent bg-accent text-white" : "border-accent text-accent hover:bg-accent/10",
                 )}
               >
-                {isFollowing ? "Following" : "Follow"}
+                {isFollowing ? "Following" : followState === "requested" ? "Requested" : "Follow"}
               </button>
             )}
           </div>
@@ -287,6 +390,7 @@ export function Reel({
         </div>
         {event && <EventStrip event={event} />}
       </div>
+      {isMe && editing && <EditPostModal post={post} open={editing} onClose={() => setEditing(false)} />}
     </article>
   );
 }

@@ -2,12 +2,14 @@
 
 import Image from "next/image";
 import { useRouter, useSearchParams } from "next/navigation";
-import { Suspense, useState, type ReactNode } from "react";
+import { Suspense, useEffect, useState, type ReactNode } from "react";
 import { Button } from "@/components/ui/button";
 import { Field, PasswordInput } from "@/components/ui/form";
 import { IconCard, IconChevronDown, IconDoc, IconLock, IconMail, IconMessage, IconTeam, IconTrash, IconWallet } from "@/components/ui/icons";
-import { Modal, PageTitle } from "@/components/ui/primitives";
+import { EmptyState, Modal, PageTitle, Spinner } from "@/components/ui/primitives";
 import { useToast } from "@/components/ui/toast";
+import { api, errorMessage, isApiError, type Dto } from "@/lib/api";
+import { logout, setMe } from "@/lib/api/session";
 import { useNest } from "@/lib/store";
 import { BankAccountsPanel, WalletPanel } from "./_components/wallet-panels";
 import { cn, strongPassword } from "@/lib/utils";
@@ -26,18 +28,35 @@ const ITEMS: { value: Tab; label: string; icon: ReactNode; organizer?: boolean }
   { value: "support", label: "Support", icon: <IconMessage size={16} /> },
 ];
 
-const LOREM =
-  "Lorem Ipsum is simply dummy text of the printing and typesetting industry. Lorem Ipsum has been the industry's standard dummy text ever since the 1500s, when an unknown printer took a galley of type and scrambled it to make a type specimen book. It has survived not only five centuries, but also the leap into electronic typesetting, remaining essentially unchanged. It was popularised in the 1960s with the release of Letraset sheets containing Lorem Ipsum passages, and more recently with desktop publishing software like Aldus PageMaker including versions of Lorem Ipsum.";
-
 const SUPPORT_EMAIL = "Support@starmagic.com";
 
-const FAQS = [
-  { q: "How do I buy a ticket?", a: "Open any event, tap Buy Ticket, choose your ticket type and quantity, then complete checkout. Your QR ticket appears under My Tickets." },
-  { q: "Can I get a refund?", a: "Refund policies are set by each organizer. Check the event details page or contact the organizer from the event screen." },
-  { q: "How do I become an organizer?", a: "Go to Settings and tap Become Organizer. You can then create an organization and publish events." },
-  { q: "How do I transfer a ticket?", a: "Open the ticket from My Tickets and use Share Via to send the QR code to a friend." },
-  { q: "Is my payment information safe?", a: "Payments are processed by our PCI-compliant partner. NEST never stores your full card number." },
-];
+type ContentKind = "terms" | "privacy" | "faq";
+
+/** Published CMS page (GET /content/:kind); `null` while loading, `false` when not published. */
+function useContent(kind: ContentKind) {
+  const [doc, setDoc] = useState<{ kind: ContentKind; value: Dto.PublicContentDto | false } | null>(null);
+  useEffect(() => {
+    let cancelled = false;
+    api.content
+      .get(kind)
+      .then((d) => !cancelled && setDoc({ kind, value: d }))
+      .catch(() => !cancelled && setDoc({ kind, value: false }));
+    return () => {
+      cancelled = true;
+    };
+  }, [kind]);
+  return doc?.kind === kind ? doc.value : null;
+}
+
+const DELETION_BLOCKERS: Record<string, string> = {
+  owns_published_events: "Your organization has upcoming published events. Cancel them or wait until they end.",
+  unsettled_orders: "You have an order waiting for payment. Complete or cancel it first.",
+  open_disputes: "A payment dispute is still open.",
+  pending_withdrawals: "A withdrawal is still being processed.",
+  nonzero_balance: "Your organization wallet still holds earnings. Withdraw them or wait until they settle.",
+  owed_balance: "Your organization owes a balance that must be settled first.",
+  marketing_balance: "Your organization still has a marketing balance.",
+};
 
 export default function SettingsPage() {
   return (
@@ -56,15 +75,21 @@ function Settings() {
   const tab: Tab = raw && allowed(raw) ? raw : "password";
   const setTab = (t: Tab) => router.replace(`/settings?tab=${t}`);
 
-  const setRole = useNest((s) => s.setRole);
-  const updateUser = useNest((s) => s.updateUser);
   const toast = useToast();
+  const [switching, setSwitching] = useState(false);
 
-  const becomeOrganizer = () => {
-    setRole("organizer");
-    updateUser({ role: "organizer" });
-    toast("Organizer mode enabled", "success");
-    router.push("/organizer/events");
+  const becomeOrganizer = async () => {
+    if (switching) return;
+    setSwitching(true);
+    try {
+      setMe(await api.users.setMode("host"), "organizer");
+      toast("Organizer mode enabled", "success");
+      router.push("/organizer/events");
+    } catch (e) {
+      toast(errorMessage(e), "error");
+    } finally {
+      setSwitching(false);
+    }
   };
 
   return (
@@ -106,6 +131,7 @@ function Settings() {
             <button
               type="button"
               onClick={becomeOrganizer}
+              disabled={switching}
               className="relative mt-2 flex items-center gap-4 overflow-hidden rounded-[16px] border border-accent/40 bg-gradient-to-br from-[#1b1b1b] to-[#0d0d0d] p-4 text-left transition hover:border-accent/70"
             >
               <span className="pointer-events-none absolute -left-6 -top-6 h-28 w-28 rounded-full bg-accent/25 blur-2xl" />
@@ -124,10 +150,10 @@ function Settings() {
 
         <div className="min-w-0 self-start rounded-[32px] bg-surface p-4 sm:p-6">
           {tab === "password" && <ChangePassword />}
-          {tab === "terms" && <TextPanel title="Terms and Conditions" />}
+          {tab === "terms" && <TextPanel kind="terms" title="Terms and Conditions" />}
           {tab === "bank" && <BankAccountsPanel />}
           {tab === "wallet" && <WalletPanel />}
-          {tab === "privacy" && <TextPanel title="Privacy Policy" />}
+          {tab === "privacy" && <TextPanel kind="privacy" title="Privacy Policy" />}
           {tab === "faq" && <FaqPanel />}
           {tab === "support" && <SupportPanel />}
           {tab === "delete" && <DeletePanel />}
@@ -147,24 +173,41 @@ function ChangePassword() {
   const [next, setNext] = useState("");
   const [confirm, setConfirm] = useState("");
   const [err, setErr] = useState<string | null>(null);
+  const [currentErr, setCurrentErr] = useState<string>();
+  const [busy, setBusy] = useState(false);
 
-  const submit = () => {
+  const submit = async () => {
+    setCurrentErr(undefined);
     if (!current) return setErr("Enter your current password.");
     if (!strongPassword(next)) return setErr("New password must be 12+ characters with upper, lower, number and symbol.");
     if (next !== confirm) return setErr("Passwords do not match.");
     if (next === current) return setErr("New password must differ from the current one.");
     setErr(null);
-    setCurrent("");
-    setNext("");
-    setConfirm("");
-    toast("Password changed successfully", "success");
+    setBusy(true);
+    try {
+      // signs out every other session
+      await api.auth.changePassword(current, next);
+      setCurrent("");
+      setNext("");
+      setConfirm("");
+      toast("Password changed successfully", "success");
+    } catch (e) {
+      if (isApiError(e, "INVALID_CREDENTIALS")) setCurrentErr("Current password is incorrect.");
+      else if (isApiError(e, "SAME_PASSWORD")) setErr("New password must differ from the current one.");
+      else if (isApiError(e, "WEAK_PASSWORD")) {
+        const f = (e.details as { failures?: string[] } | undefined)?.failures;
+        setErr(f?.length ? `Password needs: ${f.join(", ").replace(/_/g, " ")}` : e.message);
+      } else toast(errorMessage(e), "error");
+    } finally {
+      setBusy(false);
+    }
   };
 
   return (
     <div className="mx-auto max-w-[420px]">
       <PanelTitle>Change Password</PanelTitle>
       <div className="flex flex-col gap-5">
-        <Field label="Current Password">
+        <Field label="Current Password" error={currentErr}>
           <PasswordInput value={current} onChange={(e) => setCurrent(e.target.value)} placeholder="••••••••••" className="bg-[#0d0d0d]" />
         </Field>
         <Field label="Set New Password" error={err ?? undefined}>
@@ -177,7 +220,7 @@ function ChangePassword() {
           <li>At least 12 characters long but 14 or more is better.</li>
           <li>A combination of uppercase letters, lowercase letters, numbers, and symbols.</li>
         </ul>
-        <Button variant="white" block className="mt-4" onClick={submit}>
+        <Button variant="white" block className="mt-4" onClick={submit} loading={busy}>
           Change Password
         </Button>
       </div>
@@ -185,29 +228,56 @@ function ChangePassword() {
   );
 }
 
-function TextPanel({ title }: { title: string }) {
+function TextPanel({ kind, title }: { kind: "terms" | "privacy"; title: string }) {
+  const doc = useContent(kind);
+  const paragraphs = doc
+    ? (doc.body ?? "")
+        .split(/\n\s*\n/)
+        .map((p) => p.trim())
+        .filter(Boolean)
+    : [];
   return (
     <div>
-      <PanelTitle>{title}</PanelTitle>
-      <div className="flex flex-col gap-4 text-[12px] leading-relaxed text-muted">
-        {[0, 1, 2, 3].map((i) => (
-          <p key={i}>{LOREM}</p>
-        ))}
-      </div>
+      <PanelTitle>{(doc && doc.title) || title}</PanelTitle>
+      {doc === null ? (
+        <div className="grid place-items-center py-10">
+          <Spinner />
+        </div>
+      ) : paragraphs.length ? (
+        <div className="flex flex-col gap-4 text-[12px] leading-relaxed text-muted">
+          {paragraphs.map((p, i) => (
+            <p key={i} className="whitespace-pre-line">
+              {p}
+            </p>
+          ))}
+        </div>
+      ) : (
+        <EmptyState title="Not available yet" sub={`The ${title} haven't been published yet. Please check back soon.`} />
+      )}
     </div>
   );
 }
 
 function FaqPanel() {
   const [open, setOpen] = useState<number | null>(0);
+  const doc = useContent("faq");
+  const faqs = doc
+    ? (doc.items ?? []).map((it) => ({ q: it.question ?? it.title ?? "", a: it.answer ?? it.body ?? "" })).filter((f) => f.q)
+    : [];
   return (
     <div>
       <PanelTitle>FAQ</PanelTitle>
+      {doc === null && (
+        <div className="grid place-items-center py-10">
+          <Spinner />
+        </div>
+      )}
+      {doc !== null && !faqs.length && <EmptyState title="No FAQs yet" sub="Frequently asked questions will appear here soon." />}
       <div className="flex flex-col gap-2">
-        {FAQS.map((f, i) => {
+        {faqs.map((f, i) => {
           const isOpen = open === i;
           return (
-            <div key={f.q} className="rounded-[14px] bg-[#0d0d0d]">
+            <div key={`${i}-${f.q}`} className="rounded-[14px] bg-[#0d0d0d]">
               <button
                 type="button"
                 onClick={() => setOpen(isOpen ? null : i)}
@@ -258,30 +328,108 @@ function SupportPanel() {
 
 function DeletePanel() {
   const [open, setOpen] = useState(false);
-  const signOut = useNest((s) => s.signOut);
   const router = useRouter();
   const toast = useToast();
-  const confirm = () => {
-    setOpen(false);
-    signOut();
-    toast("Your account has been deleted", "info");
-    router.replace("/auth/role");
+  const [status, setStatus] = useState<Dto.DeletionStatusDto | null>(null);
+  const [hasPassword, setHasPassword] = useState(true);
+  const [labels, setLabels] = useState<Record<string, string>>(DELETION_BLOCKERS);
+  const [password, setPassword] = useState("");
+  const [pwError, setPwError] = useState<string>();
+  const [busy, setBusy] = useState(false);
+
+  // blockers (upcoming events, balances…) must be resolved before the button does anything
+  useEffect(() => {
+    let cancelled = false;
+    api.users
+      .deletionStatus()
+      .then((s) => !cancelled && setStatus(s))
+      .catch(() => {});
+    api.users
+      .me()
+      .then((me) => !cancelled && setHasPassword(me.hasPassword))
+      .catch(() => {});
+    api.meta
+      .contract()
+      .then((c) => !cancelled && c.labels?.deletionBlockers && setLabels((l) => ({ ...l, ...c.labels!.deletionBlockers })))
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  const blockers = status?.blockers ?? [];
+
+  const confirm = async () => {
+    if (hasPassword && !password) {
+      setPwError("Enter your password to confirm");
+      return;
+    }
+    setBusy(true);
+    try {
+      const res = await api.users.requestDeletion(hasPassword ? password : undefined);
+      setOpen(false);
+      // the API signs out every session
+      await logout();
+      const when = res.scheduledFor ? new Date(res.scheduledFor).toLocaleDateString(undefined, { month: "short", day: "numeric", year: "numeric" }) : null;
+      toast(when ? `Your account will be deleted on ${when}. Sign in before then to cancel.` : "Your account has been scheduled for deletion", "info");
+      router.replace("/auth/role");
+    } catch (e) {
+      if (isApiError(e, "DELETION_BLOCKED")) {
+        const b = (e.details as { blockers?: string[] } | undefined)?.blockers ?? [];
+        setStatus((s) => (s ? { ...s, blockers: b } : { status: "active", blockers: b, graceDays: 30 }));
+        setOpen(false);
+        toast("Resolve the items below before deleting your account", "error");
+      } else if (isApiError(e, "INVALID_CREDENTIALS") || isApiError(e, "INVALID_PASSWORD")) setPwError("Incorrect password");
+      else toast(errorMessage(e), "error");
+    } finally {
+      setBusy(false);
+    }
   };
+
   return (
     <div className="mx-auto max-w-[420px]">
       <PanelTitle>Delete Account</PanelTitle>
       <p className="text-[13px] leading-relaxed text-muted">
         Deleting your account permanently removes your profile, posts, tickets and messages. This action cannot be undone.
       </p>
+      {status?.graceDays ? (
+        <p className="mt-2 text-[12px] leading-relaxed text-dim">You have {status.graceDays} days to change your mind: signing in again before then cancels the deletion.</p>
+      ) : null}
+      {blockers.length > 0 && (
+        <ul className="mt-4 list-disc space-y-1 rounded-[14px] bg-[#221313] py-3 pl-8 pr-4 text-[12px] leading-relaxed text-danger">
+          {blockers.map((b) => (
+            <li key={b}>{labels[b] ?? b.replace(/_/g, " ")}</li>
+          ))}
+        </ul>
+      )}
       <button
         type="button"
-        onClick={() => setOpen(true)}
-        className="mt-6 inline-flex h-13 w-full items-center justify-center rounded-full bg-[#e5323a] px-7 text-[15px] font-semibold text-white transition hover:bg-[#c92a31]"
+        onClick={() => {
+          setPassword("");
+          setPwError(undefined);
+          setOpen(true);
+        }}
+        disabled={blockers.length > 0}
+        className="mt-6 inline-flex h-13 w-full items-center justify-center rounded-full bg-[#e5323a] px-7 text-[15px] font-semibold text-white transition hover:bg-[#c92a31] disabled:cursor-not-allowed disabled:opacity-50"
       >
         Delete my account
       </button>
       <Modal open={open} onClose={() => setOpen(false)} title="Delete account?">
         <p className="text-sm text-muted">Are you sure? All of your data will be permanently erased.</p>
+        {hasPassword && (
+          <Field label="Password" error={pwError} className="mt-5">
+            <PasswordInput
+              value={password}
+              onChange={(e) => {
+                setPassword(e.target.value);
+                setPwError(undefined);
+              }}
+              placeholder="Enter your password"
+              autoComplete="current-password"
+              className="bg-[#141414]"
+            />
+          </Field>
+        )}
         <div className="mt-6 flex gap-3">
           <Button variant="ghost" block onClick={() => setOpen(false)}>
             Cancel
@@ -289,9 +437,10 @@ function DeletePanel() {
           <button
             type="button"
             onClick={confirm}
-            className="inline-flex h-13 w-full items-center justify-center rounded-full bg-[#e5323a] px-7 text-[15px] font-semibold text-white transition hover:bg-[#c92a31]"
+            disabled={busy}
+            className="inline-flex h-13 w-full items-center justify-center rounded-full bg-[#e5323a] px-7 text-[15px] font-semibold text-white transition hover:bg-[#c92a31] disabled:opacity-60"
           >
-            Delete
+            {busy ? <Spinner className="h-4 w-4 border-white border-t-transparent" /> : "Delete"}
           </button>
         </div>
       </Modal>

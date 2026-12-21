@@ -3,10 +3,11 @@
 import Image from "next/image";
 import { useRouter } from "next/navigation";
 import { useMemo, useState } from "react";
-import { eventLinks, TRACKING_SOURCES, trackingUrl } from "@/lib/marketing";
+import { api, errorMessage, isApiError } from "@/lib/api";
+import { TRACKING_SOURCES } from "@/lib/marketing";
 import { useNest } from "@/lib/store";
-import type { EventItem, TrackingLink, TrackingSource } from "@/lib/types";
-import { cn, uid } from "@/lib/utils";
+import type { EventItem, TrackingSource } from "@/lib/types";
+import { cn } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
 import { Field, Input } from "@/components/ui/form";
 import { Modal } from "@/components/ui/primitives";
@@ -23,24 +24,37 @@ export function CreateTrackingLink({ id }: { id: string }) {
 function Form({ event }: { event: EventItem }) {
   const router = useRouter();
   const toast = useToast();
-  const updateEvent = useNest((s) => s.updateEvent);
   const allEvents = useNest((s) => s.events);
-  const myEvents = useMemo(() => allEvents.filter((e) => e.status !== "draft"), [allEvents]);
+  // links belong to an organization: only its other events can be picked
+  const myEvents = useMemo(
+    () => allEvents.filter((e) => e.status !== "draft" && e.organizationId === event.organizationId),
+    [allEvents, event.organizationId],
+  );
+  const [busy, setBusy] = useState(false);
   const [name, setName] = useState("");
   const [source, setSource] = useState<TrackingSource | null>(null);
   const [picker, setPicker] = useState(false);
   const [error, setError] = useState<string>();
 
-  const create = () => {
-    const list = eventLinks(event);
+  // POST /organizations/:orgId/tracking-links { eventId, campaign, label (channel), destination }
+  const create = async () => {
     if (!name.trim()) return setError("Give the link a name");
     if (!source) return setError("Pick where you'll share this link");
-    if (list.some((l) => l.name.toLowerCase() === name.trim().toLowerCase())) return setError("A link with this name already exists");
-    const now = new Date().toISOString();
-    const link: TrackingLink = { id: uid("lnk"), name: name.trim(), source, url: trackingUrl(event.id, name), clicks: 0, sales: 0, revenue: 0, createdAt: now };
-    updateEvent(event.id, { trackingLinks: [link, ...list] });
-    toast("Tracking link created", "success");
-    router.push(`/organizer/events/${event.id}/tracking-links/${link.id}`);
+    setBusy(true);
+    try {
+      const link = await api.trackingLinks.create(event.organizationId, {
+        eventId: event.id,
+        campaign: name.trim(),
+        label: source,
+        destination: "event_page",
+      });
+      toast("Tracking link created", "success");
+      router.push(`/organizer/events/${event.id}/tracking-links/${link.id}`);
+    } catch (e) {
+      setBusy(false);
+      if (isApiError(e, "TRACKING_LINK_NAME_TAKEN")) setError("A link with this name already exists");
+      else setError(errorMessage(e));
+    }
   };
 
   return (
@@ -94,7 +108,7 @@ function Form({ event }: { event: EventItem }) {
       </Field>
       <InfoNote>Every click and ticket sale from this link is tracked, so you can see which channel brings guests.</InfoNote>
       {error && <p className="text-sm text-danger">{error}</p>}
-      <Button size="lg" block onClick={create}>
+      <Button size="lg" block onClick={create} loading={busy}>
         Create Tracking Link
       </Button>
 

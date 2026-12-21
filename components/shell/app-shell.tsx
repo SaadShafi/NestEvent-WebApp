@@ -3,7 +3,8 @@
 import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
 import { useEffect, useRef, useState, type ReactNode } from "react";
-import { useNest } from "@/lib/store";
+import { useNest, type NestState } from "@/lib/store";
+import { api, type Dto } from "@/lib/api";
 import { cn } from "@/lib/utils";
 import {
   IconBell,
@@ -18,7 +19,7 @@ import {
   IconUser,
   IconPlus,
 } from "@/components/ui/icons";
-import { Avatar } from "@/components/ui/primitives";
+import { Avatar, Spinner } from "@/components/ui/primitives";
 import { NestLogo } from "@/components/ui/nest-logo";
 import { LocationInput } from "@/components/ui/location-input";
 import { CreateMenu } from "@/components/shell/create-menu";
@@ -34,6 +35,33 @@ const NAV = [
   { href: "/account", label: "Account", icon: IconUser, roles: ["guest", "organizer"] },
 ];
 
+type Notice = NestState["notifications"][number];
+
+/** Deep link for a notification (data carries eventId / orderId / postId / url…). */
+function notificationHref(n: Dto.NotificationDto): string | undefined {
+  const d = n.data ?? {};
+  if (d.url?.startsWith("/")) return d.url;
+  if (n.type === "team_invite") {
+    const id = d.inviteId ?? d.invitationId ?? d.id;
+    return id ? `/team-invitation/${id}` : undefined;
+  }
+  if (n.type === "message_received") return "/messages";
+  if (n.type === "new_follower" || n.type === "follow_request" || n.type === "follow_accepted") return "/account/friends";
+  if (d.postId) return `/social/post/${d.postId}/comments`;
+  if (d.orderId) return `/tickets/${d.orderId}`;
+  if (d.eventId) return `/events/${d.eventId}`;
+  return undefined;
+}
+
+const toNotice = (n: Dto.NotificationDto): Notice & { invite?: boolean } => ({
+  id: n.id,
+  text: n.title && n.body ? `${n.title}: ${n.body}` : n.body || n.title,
+  read: n.read,
+  at: n.createdAt,
+  href: notificationHref(n),
+  invite: n.type === "team_invite" || n.type === "event_invite",
+});
+
 /** Pages a visitor can browse without an account (Figma "Anonymous Browse"). */
 const BROWSE = ["/dashboard", "/search"];
 
@@ -41,7 +69,11 @@ export function AppShell({ children }: { children: ReactNode }) {
   const pathname = usePathname();
   const router = useRouter();
   const { user, role, hydrated, notifications, markNotificationsRead, currentLocation, setCurrentLocation } = useNest();
+  const unreadCount = useNest((s) => s.unreadCount);
   const [notifOpen, setNotifOpen] = useState(false);
+  const [notifLoading, setNotifLoading] = useState(false);
+  const [notifCursor, setNotifCursor] = useState<string | null>(null);
+  const [inviteIds, setInviteIds] = useState<Set<string>>(new Set());
   const [userOpen, setUserOpen] = useState(false);
   const [locOpen, setLocOpen] = useState(false);
   const [createOpen, setCreateOpen] = useState(false);
@@ -79,7 +111,42 @@ export function AppShell({ children }: { children: ReactNode }) {
     return <div className="grid min-h-screen place-items-center text-dim">Loading…</div>;
   }
 
-  const unread = notifications.filter((n) => !n.read).length;
+  const unread = unreadCount;
+
+  /** GET /notifications (cursor). First page replaces the list; opening marks everything read. */
+  const loadNotifications = async (cursor?: string) => {
+    setNotifLoading(true);
+    try {
+      const r = await api.notifications.list({ cursor, limit: 20 });
+      const list = r.data.map(toNotice);
+      setInviteIds((s) => new Set([...(cursor ? s : []), ...list.filter((n) => n.invite).map((n) => n.id)]));
+      useNest.setState((s) => ({
+        notifications: cursor ? [...s.notifications, ...list.filter((n) => !s.notifications.some((x) => x.id === n.id))] : list,
+      }));
+      setNotifCursor(r.pagination.nextCursor ?? null);
+    } catch {
+      /* keep what we have */
+    } finally {
+      setNotifLoading(false);
+    }
+  };
+
+  const openNotifications = () => {
+    const opening = !notifOpen;
+    setNotifOpen(opening);
+    if (!opening) return;
+    void loadNotifications().then(() => {
+      if (useNest.getState().unreadCount > 0 || useNest.getState().notifications.some((n) => !n.read)) {
+        api.notifications
+          .readAll()
+          .then(() => {
+            markNotificationsRead();
+            useNest.setState({ unreadCount: 0 });
+          })
+          .catch(() => {});
+      }
+    });
+  };
   const nav = user ? NAV.filter((n) => n.roles.includes(role)) : NAV.filter((n) => BROWSE.includes(n.href));
 
   const sidebar = (
@@ -196,23 +263,27 @@ export function AppShell({ children }: { children: ReactNode }) {
           <div ref={notifRef} className="relative">
             <button
               type="button"
-              onClick={() => {
-                setNotifOpen((v) => !v);
-                if (!notifOpen) markNotificationsRead();
-              }}
+              onClick={openNotifications}
               className="relative grid h-11 w-11 place-items-center rounded-full text-text hover:bg-surface"
               aria-label="Notifications"
             >
               <IconBell size={22} />
               {unread > 0 && (
                 <span className="absolute right-1.5 top-1.5 grid h-4 min-w-4 place-items-center rounded-full bg-danger px-1 text-[10px] font-bold text-white">
-                  {unread}
+                  {unread > 99 ? "99+" : unread}
                 </span>
               )}
             </button>
             {notifOpen && (
               <div className="absolute -right-12 top-[calc(100%+8px)] w-[min(340px,calc(100vw-32px))] rounded-[24px] border border-border bg-[#141414] p-3 shadow-2xl sm:right-0">
                 <p className="px-2 pb-2 text-sm font-semibold text-text">Notifications</p>
+                {notifLoading && !notifications.length && (
+                  <div className="grid place-items-center py-6">
+                    <Spinner />
+                  </div>
+                )}
+                {!notifLoading && !notifications.length && <p className="px-3 py-4 text-center text-sm text-dim">You&apos;re all caught up.</p>}
+                <div className="max-h-[60vh] overflow-y-auto">
                 {notifications.map((n) =>
                   n.href ? (
                     <Link
@@ -222,7 +293,7 @@ export function AppShell({ children }: { children: ReactNode }) {
                       className="block rounded-[14px] px-3 py-2.5 text-sm text-text hover:bg-surface"
                     >
                       {n.text}
-                      <span className="mt-0.5 block text-xs font-medium text-accent">View invitation →</span>
+                      <span className="mt-0.5 block text-xs font-medium text-accent">{inviteIds.has(n.id) ? "View invitation →" : "View →"}</span>
                     </Link>
                   ) : (
                     <div key={n.id} className="rounded-[14px] px-3 py-2.5 text-sm text-muted hover:bg-surface">
@@ -230,6 +301,17 @@ export function AppShell({ children }: { children: ReactNode }) {
                     </div>
                   ),
                 )}
+                {notifCursor && (
+                  <button
+                    type="button"
+                    onClick={() => loadNotifications(notifCursor)}
+                    disabled={notifLoading}
+                    className="mt-1 block w-full rounded-[14px] px-3 py-2 text-center text-xs font-medium text-accent hover:bg-surface disabled:opacity-60"
+                  >
+                    {notifLoading ? "Loading…" : "Load more"}
+                  </button>
+                )}
+                </div>
               </div>
             )}
           </div>

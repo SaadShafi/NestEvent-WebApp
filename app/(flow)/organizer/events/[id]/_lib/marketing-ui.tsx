@@ -3,7 +3,8 @@
 import Image from "next/image";
 import type { ReactNode } from "react";
 import { formatEventDate } from "@/lib/data";
-import type { EventItem, TrackingSource } from "@/lib/types";
+import { promoState } from "@/lib/marketing";
+import type { EventItem, PromoCode, TrackingSource } from "@/lib/types";
 import { cn } from "@/lib/utils";
 import {
   IconDots,
@@ -41,6 +42,14 @@ export function MiniStat({ label, value, className }: { label: string; value: Re
     </div>
   );
 }
+
+/* ---------- promo codes ---------- */
+
+/** promoState() with the API's "no usage limit" (0) treated as unlimited. */
+export const promoStateOf = (p: PromoCode) => promoState({ ...p, usageLimit: p.usageLimit || Number.POSITIVE_INFINITY });
+
+/** "12 / 500 uses" or "12 uses" when unlimited. */
+export const promoUses = (p: PromoCode) => (p.usageLimit ? `${p.uses} / ${p.usageLimit} uses` : `${p.uses} ${p.uses === 1 ? "use" : "uses"}`);
 
 /* ---------- tracking link sources ---------- */
 
