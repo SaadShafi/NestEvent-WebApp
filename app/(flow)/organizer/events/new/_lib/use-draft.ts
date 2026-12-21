@@ -34,6 +34,17 @@ export const WIZARD = {
   tickets: "/organizer/events/new/tickets",
   ticketsAdd: "/organizer/events/new/tickets/add",
   ticketsRestrictions: "/organizer/events/new/tickets/restrictions",
+  ticketGroups: "/organizer/events/new/ticket-groups",
+  ticketGroupsAdd: "/organizer/events/new/ticket-groups/add",
+  ticketGroupsManage: "/organizer/events/new/ticket-groups/manage",
+  ticketRules: "/organizer/events/new/ticket-rules",
+  ticketRulesAdd: "/organizer/events/new/ticket-rules/add",
+  fees: "/organizer/events/new/fees",
+  feesAdd: "/organizer/events/new/fees/add",
+  questions: "/organizer/events/new/questions",
+  questionsAdd: "/organizer/events/new/questions/add",
+  confirmation: "/organizer/events/new/confirmation",
+  inviteGuests: "/organizer/events/new/invite-guests",
   guestList: "/organizer/events/new/guest-list",
   review: "/organizer/events/new/review",
   boost: "/organizer/events/new/boost",
@@ -42,7 +53,33 @@ export const WIZARD = {
 
 /** The step after visibility/password depends on the attendance model. */
 export function afterAccessStep(draft: DraftEvent | null) {
-  return draft?.attendance === "rsvp" ? WIZARD.guestList : WIZARD.tickets;
+  return wizardFlow(draft)[0];
+}
+
+/**
+ * Order of the steps that follow Event Visibility (Figma Create Event):
+ * ticketed → Ticket Types, Ticket Groups, Ticket Rules, Checkout Fees, Checkout Questions,
+ * Confirmation Message, Guest List, Review; RSVP events have no tickets, groups, rules or fees.
+ */
+type FlowStep = (typeof WIZARD)[
+  "tickets" | "ticketGroups" | "ticketRules" | "fees" | "questions" | "confirmation" | "guestList" | "review"
+];
+
+export function wizardFlow(draft: DraftEvent | null): FlowStep[] {
+  return draft?.attendance === "rsvp"
+    ? [WIZARD.guestList, WIZARD.questions, WIZARD.confirmation, WIZARD.review]
+    : [WIZARD.tickets, WIZARD.ticketGroups, WIZARD.ticketRules, WIZARD.fees, WIZARD.questions, WIZARD.confirmation, WIZARD.guestList, WIZARD.review];
+}
+
+/** Back / Next routes for a step in the flow above. */
+export function wizardNav(step: FlowStep, draft: DraftEvent | null) {
+  const flow = wizardFlow(draft);
+  const i = flow.indexOf(step);
+  const access = draft?.visibility === "password" ? WIZARD.password : WIZARD.visibility;
+  return {
+    back: i > 0 ? flow[i - 1] : access,
+    next: i >= 0 && i < flow.length - 1 ? flow[i + 1] : WIZARD.review,
+  };
 }
 
 export const TICKET_STASH_KEY = "nest-ticket-draft";

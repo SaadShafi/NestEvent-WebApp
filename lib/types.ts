@@ -133,6 +133,122 @@ export interface EventItem {
   boosted?: boolean;
   ownerId?: string;
   createdAt?: string;
+  // Create Event wizard extras (Figma: Ticket Groups, Ticket Rules, Custom Checkout Fees,
+  // Checkout Questions, Confirmation Message, Invite Guests)
+  ticketGroups?: TicketGroup[];
+  ticketRules?: TicketRule[];
+  fees?: CheckoutFee[];
+  questions?: CheckoutQuestion[];
+  confirmationMessage?: string;
+  invitedGuests?: string[];
+  // Event management (Figma: Door Sales, Ticket Validity, Promo codes, Tracking links)
+  doorSales?: DoorSalesSettings;
+  validity?: { enabled: boolean; rules: ValidityRule[] };
+  promoCodes?: PromoCode[];
+  trackingLinks?: TrackingLink[];
+}
+
+export interface TicketGroup {
+  id: string;
+  name: string;
+  description?: string;
+  visible: boolean;
+  ticketIds: string[];
+}
+
+export type TicketRuleCondition = "sells-out" | "limit";
+
+/** "<ticket> becomes available after <dependsOn> sells out / hits its buy limit". */
+export interface TicketRule {
+  id: string;
+  ticketId: string;
+  dependsOnId: string;
+  condition: TicketRuleCondition;
+  enabled: boolean;
+}
+
+export interface CheckoutFee {
+  id: string;
+  name: string;
+  kind: "fixed" | "percent";
+  amount: number;
+  applyTo: "event" | "tickets";
+  ticketIds?: string[];
+  enabled: boolean;
+}
+
+export type QuestionType = "text" | "single" | "multi" | "file";
+
+export interface CheckoutQuestion {
+  id: string;
+  label: string;
+  type: QuestionType;
+  options?: string[];
+  required: boolean;
+}
+
+/** Guest answers to an event's checkout questions, keyed by question id. */
+export type CheckoutAnswers = Record<string, string | string[]>;
+
+export interface DoorSalesSettings {
+  enabled: boolean;
+  ticketIds: string[];
+  payment: "cash" | "card" | "both";
+  issuance: "qr" | "printed";
+}
+
+export type ValidityType = "datetime" | "date" | "duration";
+
+export interface ValidityRule {
+  id: string;
+  ticketId: string;
+  type: ValidityType;
+  /** ISO local date-time (or date) — for "duration", `hours` is used instead. */
+  from?: string;
+  until?: string;
+  hours?: number;
+}
+
+export interface PromoCode {
+  id: string;
+  code: string;
+  kind: "percent" | "fixed";
+  value: number;
+  appliesTo: "all" | "selected";
+  ticketIds?: string[];
+  usageLimit: number;
+  perUserLimit: number;
+  starts: string;
+  expires: string;
+  uses: number;
+  paused?: boolean;
+  /** running totals for Promo Code Detail */
+  revenue?: number;
+  discounted?: number;
+  views?: number;
+}
+
+export type TrackingSource =
+  | "Instagram"
+  | "TikTok"
+  | "Snapchat"
+  | "Share"
+  | "Community"
+  | "Email"
+  | "Message"
+  | "Link"
+  | "Other";
+
+export interface TrackingLink {
+  id: string;
+  name: string;
+  source: TrackingSource;
+  url: string;
+  clicks: number;
+  sales: number;
+  revenue: number;
+  createdAt: string;
+  lastActivity?: string;
 }
 
 export interface CartLine {
@@ -157,6 +273,12 @@ export interface Order {
   tax: number;
   createdAt: string;
   address?: DeliveryAddress;
+  promo?: string;
+  fees?: { name: string; amount: number }[];
+  answers?: CheckoutAnswers;
+  /** "door" = sold in person by the organizer (Door Sales). */
+  channel?: "online" | "door";
+  payment?: "cash" | "card";
 }
 
 export interface DeliveryAddress {
@@ -237,4 +359,82 @@ export interface Person {
   stats?: { posts: number; followers: string; followings: number };
   gallery?: string[];
   cover?: string;
+}
+
+export interface Rsvp {
+  eventId: string;
+  email: string;
+  phone: string;
+  marketing: boolean;
+  answers?: CheckoutAnswers;
+  createdAt: string;
+}
+
+export type GuestRefundStatus = "pending" | "refunded" | "declined";
+
+/** A refund the signed-in guest asked for on one of their orders. */
+export interface GuestRefund {
+  id: string;
+  orderId: string;
+  eventId: string;
+  reason: string;
+  details: string;
+  status: GuestRefundStatus;
+  createdAt: string;
+}
+
+/** An invite to join an organization's team (Figma "Team Invitation"). */
+export interface TeamInvitation {
+  id: string;
+  organizationId: string;
+  organizationName: string;
+  invitedBy: string;
+  role: TeamMember["role"];
+  status: "pending" | "accepted" | "declined";
+  createdAt: string;
+}
+
+export type CampaignStatus = "active" | "completed" | "rejected";
+
+/** Figma "SMS Blast": a text message to attendees. */
+export interface SmsBlast {
+  id: string;
+  title: string;
+  message: string;
+  audience: "current" | "past" | "both";
+  scope: "event" | "all";
+  eventId?: string;
+  consentOnly: boolean;
+  recipients: number;
+  delivered: number;
+  failed: number;
+  pending: number;
+  status: CampaignStatus;
+  createdAt: string;
+}
+
+/** Figma "Boost Event": paid discovery priority for an event. */
+export interface BoostCampaign {
+  id: string;
+  eventId: string;
+  days: number;
+  dailyBudget: number;
+  total: number;
+  startsAt: string;
+  status: CampaignStatus;
+  impressions: number;
+  clicks: number;
+  createdAt: string;
+}
+
+export interface Review {
+  id: string;
+  eventId: string;
+  organizationId: string;
+  authorName: string;
+  authorAvatar?: string;
+  anonymous?: boolean;
+  rating: number;
+  text: string;
+  createdAt: string;
 }

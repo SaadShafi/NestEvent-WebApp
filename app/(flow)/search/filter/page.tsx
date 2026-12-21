@@ -56,7 +56,7 @@ function Filter() {
   };
 
   return (
-    <FlowPage title="Filter" backHref="/search" width="sm">
+    <FlowPage title="Filter" backHref="/search" width="sm" requireAuth={false}>
       <div className="flex flex-col gap-6">
         <Field label="Category">
           <Select

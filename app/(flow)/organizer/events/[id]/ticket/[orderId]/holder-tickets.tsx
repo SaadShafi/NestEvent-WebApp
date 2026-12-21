@@ -7,7 +7,7 @@ import { ticketUnits, useEventOps } from "../../_lib/event-ops";
 import { OpsPage, TicketUnitRow } from "../../_lib/ops-ui";
 
 export function HolderTickets({ id, orderId }: { id: string; orderId: string }) {
-  return <OpsPage id={id} title="Ticket" width="md">{(event) => <Holder event={event} orderId={orderId} />}</OpsPage>;
+  return <OpsPage id={id} title="Ticket" width="md" doorManager>{(event) => <Holder event={event} orderId={orderId} />}</OpsPage>;
 }
 
 /** Ticket (Figma, after scanning a guest): holder header and every ticket they hold for this event. */

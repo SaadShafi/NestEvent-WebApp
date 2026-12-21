@@ -1,15 +1,19 @@
 "use client";
 
 import Image from "next/image";
+import Link from "next/link";
+import { useRouter } from "next/navigation";
 import { useState } from "react";
 import { AVATARS, formatLongDate, formatTime12 } from "@/lib/data";
+import { rememberNext } from "@/lib/auth-next";
 import { useNest } from "@/lib/store";
 import { cn } from "@/lib/utils";
 import { FlowPage } from "@/components/shell/flow-layout";
 import { Button } from "@/components/ui/button";
-import { IconCalendarSolid, IconChevronRight, IconClose, IconDoc, IconPin } from "@/components/ui/icons";
+import { IconCalendarSolid, IconCheckCircle, IconChevronRight, IconClose, IconDoc, IconPin } from "@/components/ui/icons";
 import { MapView } from "@/components/ui/map-view";
 import { Avatar, AvatarGroup, EmptyState, Rating } from "@/components/ui/primitives";
+import { CancelRsvpModal, ConfirmRsvpModal, PasswordGateModal, useEventLocked } from "./_components/guest-modals";
 
 type Panel = "location" | "time" | "info" | null;
 
@@ -27,10 +31,16 @@ export function EventDetails({ id }: { id: string }) {
   const [more, setMore] = useState(false);
   const [panel, setPanel] = useState<Panel>(null);
   const [mapOpen, setMapOpen] = useState(true);
+  const rsvp = useNest((s) => s.rsvps.find((r) => r.eventId === id));
+  const [rsvpOpen, setRsvpOpen] = useState(false);
+  const [cancelOpen, setCancelOpen] = useState(false);
+  const locked = useEventLocked(event);
+  const signedIn = useNest((s) => !!s.user);
+  const router = useRouter();
 
   if (!event) {
     return (
-      <FlowPage title="Event Details" backHref="/dashboard" width="md">
+      <FlowPage title="Event Details" backHref="/dashboard" width="md" requireAuth={false}>
         <EmptyState title="Event not found" sub="This event may have been removed or the link is wrong." action={<Button href="/dashboard">Back to Dashboard</Button>} />
       </FlowPage>
     );
@@ -39,10 +49,14 @@ export function EventDetails({ id }: { id: string }) {
   const short = event.description.length > 150 && !more ? event.description.slice(0, 150).trimEnd() : event.description;
   const cityLine = [event.location.city, shortCountry(event.location.country)].filter(Boolean).join(", ") || event.location.address;
   const toggle = (p: Panel) => setPanel((cur) => (cur === p ? null : p));
+  const isPast = event.status === "past" || event.endDate < new Date().toISOString().slice(0, 10);
 
   return (
-    <FlowPage title="Event Details" width="xl">
-      <div className="flex flex-col gap-10">
+    <FlowPage title="Event Details" width="xl" requireAuth={false}>
+      {locked && <PasswordGateModal event={event} />}
+      <ConfirmRsvpModal event={event} open={rsvpOpen} onClose={() => setRsvpOpen(false)} />
+      <CancelRsvpModal event={event} open={cancelOpen} onClose={() => setCancelOpen(false)} />
+      <div className={cn("flex flex-col gap-10", locked && "pointer-events-none select-none blur-md")} aria-hidden={locked || undefined}>
         {/* Hero */}
         <div className="relative h-[280px] w-full overflow-hidden rounded-[28px] bg-surface-2">
           <Image src={event.cover} alt="" fill sizes="1200px" className="scale-110 object-cover blur-2xl" aria-hidden />
@@ -67,7 +81,9 @@ export function EventDetails({ id }: { id: string }) {
               <Avatar src={event.organizerLogo} size={56} alt={event.organizerName} />
               <div className="flex flex-col">
                 <span className="text-[20px] font-semibold text-text">{event.organizerName}</span>
-                <Rating value={event.organizerRating ?? 0} count={event.organizerRatingCount} />
+                <Link href={`/events/${event.id}/reviews`} className="self-start hover:opacity-80" title="Rating & Reviews">
+                  <Rating value={event.organizerRating ?? 0} count={event.organizerRatingCount} />
+                </Link>
               </div>
             </div>
 
@@ -91,22 +107,75 @@ export function EventDetails({ id }: { id: string }) {
                 <Button href={`/tickets/${order.id}`} variant="white" size="lg" className="min-w-[200px] flex-1 sm:flex-none">
                   Ticket Order
                 </Button>
-                <Button href={`/events/${event.id}/checkout`} variant="ghost" size="lg" className="flex-1 sm:flex-none">
-                  Buy More
-                </Button>
+                {isPast ? (
+                  <Button href={`/events/${event.id}/review`} size="lg" className="flex-1 sm:flex-none">
+                    Write a Review
+                  </Button>
+                ) : (
+                  <Button href={`/events/${event.id}/checkout`} variant="ghost" size="lg" className="flex-1 sm:flex-none">
+                    Buy More
+                  </Button>
+                )}
+              </div>
+            ) : event.attendance === "rsvp" && rsvp ? (
+              <div className="mt-2 flex flex-wrap items-center gap-8">
+                <div className="flex items-center gap-3">
+                  <IconCheckCircle size={28} className="text-success" />
+                  <div className="flex flex-col">
+                    <span className="text-[13px] text-dim">RSVP Confirmed</span>
+                    <span className="text-[22px] font-medium text-text">You&apos;re going</span>
+                  </div>
+                </div>
+                {isPast ? (
+                  <Button href={`/events/${event.id}/review`} size="lg" className="min-w-[200px]">
+                    Write a Review
+                  </Button>
+                ) : (
+                  <Button variant="outline" size="lg" className="min-w-[200px]" onClick={() => setCancelOpen(true)}>
+                    Cancel RSVP
+                  </Button>
+                )}
               </div>
             ) : (
               <div className="mt-2 flex flex-wrap items-center gap-8">
                 <div className="flex flex-col">
                   <span className="text-[13px] text-dim">Price</span>
                   <span className="text-[22px] font-medium text-text">
-                    $ {event.price.toFixed(2)}
-                    <span className="text-[14px] text-muted">/Person</span>
+                    {event.attendance === "rsvp" && !event.price ? (
+                      "Free"
+                    ) : (
+                      <>
+                        $ {event.price.toFixed(2)}
+                        <span className="text-[14px] text-muted">/Person</span>
+                      </>
+                    )}
                   </span>
                 </div>
-                <Button href={`/events/${event.id}/checkout`} size="lg" className="min-w-[200px]">
-                  {event.attendance === "rsvp" ? "RSVP" : "Buy Ticket"}
-                </Button>
+                {isPast ? (
+                  <Button size="lg" className="min-w-[200px]" disabled>
+                    Event Ended
+                  </Button>
+                ) : !signedIn ? (
+                  // Anonymous Browse: sign in first, then come back to this event
+                  <Button
+                    size="lg"
+                    className="min-w-[200px]"
+                    onClick={() => {
+                      rememberNext(`/events/${event.id}`);
+                      router.push("/auth/role");
+                    }}
+                  >
+                    {event.attendance === "rsvp" ? "Sign in to RSVP" : "Sign in to Buy"}
+                  </Button>
+                ) : event.attendance === "rsvp" ? (
+                  <Button size="lg" className="min-w-[200px]" onClick={() => setRsvpOpen(true)}>
+                    RSVP
+                  </Button>
+                ) : (
+                  <Button href={`/events/${event.id}/checkout`} size="lg" className="min-w-[200px]">
+                    Buy Ticket
+                  </Button>
+                )}
               </div>
             )}
           </div>

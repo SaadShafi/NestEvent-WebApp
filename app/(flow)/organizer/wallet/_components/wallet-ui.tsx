@@ -1,7 +1,7 @@
 "use client";
 
 import Link from "next/link";
-import { useMemo, useState, type ReactNode, type SVGProps } from "react";
+import { useState, type ReactNode, type SVGProps } from "react";
 import { money } from "@/lib/data";
 import { cn } from "@/lib/utils";
 import {
@@ -11,12 +11,13 @@ import {
   signedAmount,
   transactionTime,
   useWallet,
+  type BankAccount,
   type CardBrand,
   type WalletTransaction,
 } from "@/lib/wallet-store";
 import { Button } from "@/components/ui/button";
-import { Field, Input, Select } from "@/components/ui/form";
-import { IconCalendar, IconMastercard } from "@/components/ui/icons";
+import { Field, Input } from "@/components/ui/form";
+import { IconCalendar, IconCheckCircle, IconMastercard } from "@/components/ui/icons";
 import { Avatar, Modal } from "@/components/ui/primitives";
 import { useToast } from "@/components/ui/toast";
 
@@ -167,16 +168,54 @@ export function DatePill({ value, onChange }: { value: Date; onChange: (d: Date)
 /* Withdraw modal (port of WithdrawSheet) */
 /* ------------------------------------------------------------------ */
 
+type WithdrawStep = "amount" | "confirm" | "done";
+const WITHDRAW_TITLE: Record<WithdrawStep, string> = { amount: "Withdraw", confirm: "Confirm Withdrawal", done: "" };
+
+/** Figma Withdraw Amount → Confirm Withdrawal → Withdrawal Requested. */
 export function WithdrawModal({ open, onClose }: { open: boolean; onClose: () => void }) {
+  const [step, setStep] = useState<WithdrawStep>("amount");
+  const close = () => {
+    onClose();
+    setStep("amount");
+  };
   return (
-    <Modal open={open} onClose={onClose} title="Withdraw">
+    <Modal open={open} onClose={close} title={WITHDRAW_TITLE[step] || undefined} hideClose={step === "done"}>
       {/* Remount per open so the form resets each time. */}
-      {open && <WithdrawForm onClose={onClose} />}
+      {open && <WithdrawFlow step={step} setStep={setStep} onClose={close} />}
     </Modal>
   );
 }
 
-function WithdrawForm({ onClose }: { onClose: () => void }) {
+function BankChoice({ bank, active, onClick }: { bank: BankAccount; active: boolean; onClick?: () => void }) {
+  const inner = (
+    <>
+      <span className="grid h-11 w-11 shrink-0 place-items-center rounded-full bg-[#2a1a0c] text-accent">
+        <IconBank size={20} />
+      </span>
+      <span className="flex min-w-0 flex-1 flex-col">
+        <span className="truncate text-[15px] font-semibold text-text">{bank.bankName ?? bank.holder}</span>
+        <span className="truncate text-xs text-muted">
+          {bank.holder} · {maskAccount(bank.number)}
+        </span>
+      </span>
+      {onClick && (
+        <span className={cn("grid h-5 w-5 shrink-0 place-items-center rounded-full border-2", active ? "border-accent" : "border-dim")}>
+          {active && <span className="h-2.5 w-2.5 rounded-full bg-accent" />}
+        </span>
+      )}
+    </>
+  );
+  const cls = cn("flex w-full items-center gap-3 rounded-[20px] border bg-surface-2 px-4 py-3 text-left transition", active ? "border-accent" : "border-transparent");
+  return onClick ? (
+    <button type="button" role="radio" aria-checked={active} onClick={onClick} className={cn(cls, "hover:bg-surface-3")}>
+      {inner}
+    </button>
+  ) : (
+    <div className={cls}>{inner}</div>
+  );
+}
+
+function WithdrawFlow({ step, setStep, onClose }: { step: WithdrawStep; setStep: (s: WithdrawStep) => void; onClose: () => void }) {
   const toast = useToast();
   const balance = useWallet((s) => s.balance);
   const bankAccounts = useWallet((s) => s.bankAccounts);
@@ -185,41 +224,75 @@ function WithdrawForm({ onClose }: { onClose: () => void }) {
   const [amount, setAmount] = useState("");
   const [bankId, setBankId] = useState(() => bankAccounts.find((b) => b.isDefault)?.id ?? bankAccounts[0]?.id ?? "");
   const [errors, setErrors] = useState<{ amount?: string; bank?: string }>({});
+  const value = parseMoney(amount);
+  const bank = bankAccounts.find((b) => b.id === bankId);
 
-  const options = useMemo(
-    () => bankAccounts.map((b) => ({ value: b.id, label: `${b.holder} · ${maskAccount(b.number)}` })),
-    [bankAccounts],
-  );
-
-  const submit = () => {
-    const value = parseMoney(amount);
-    const next: typeof errors = {};
-    if (value <= 0) next.amount = "Enter an amount to withdraw";
-    else if (value > balance) next.amount = `Amount exceeds your balance of ${money(balance)}`;
-    if (!bankId) next.bank = "Select a bank account";
-    setErrors(next);
-    if (Object.keys(next).length) {
-      toast(next.amount ?? next.bank ?? "Please check the form", "error");
-      return;
-    }
-    withdraw(value, bankId);
-    toast(`Withdrawal of ${money(value)} requested`, "success");
-    onClose();
+  const next = () => {
+    const errs: typeof errors = {};
+    if (value <= 0) errs.amount = "Enter an amount to withdraw";
+    else if (value > balance) errs.amount = `Amount exceeds your balance of ${money(balance)}`;
+    if (!bank) errs.bank = "Select a bank account";
+    setErrors(errs);
+    if (Object.keys(errs).length) return;
+    setStep("confirm");
   };
+
+  if (step === "done") {
+    return (
+      <div className="flex flex-col items-center gap-4 pt-2 text-center">
+        <span className="grid h-16 w-16 place-items-center rounded-full bg-success/15 text-success">
+          <IconCheckCircle size={34} />
+        </span>
+        <h2 className="text-[24px] font-semibold text-text">Withdrawal Requested</h2>
+        <p className="text-sm text-muted">
+          {money(value)} will be sent to your bank account. Please wait 24 to 48 hours for the admin to approve your request.
+        </p>
+        <Button variant="white" size="lg" block onClick={onClose} className="mt-2">
+          Back to Wallet
+        </Button>
+      </div>
+    );
+  }
+
+  if (step === "confirm" && bank) {
+    return (
+      <div className="flex flex-col gap-5">
+        <p className="-mt-2 text-sm text-muted">
+          <span className="font-semibold text-text">{money(value)}</span> will be sent to this bank account.
+        </p>
+        <BankChoice bank={bank} active />
+        <div className="grid grid-cols-2 gap-3">
+          <Button variant="outline" onClick={() => setStep("amount")}>
+            Cancel
+          </Button>
+          <Button
+            variant="white"
+            onClick={() => {
+              withdraw(value, bank.id);
+              toast(`Withdrawal of ${money(value)} requested`, "success");
+              setStep("done");
+            }}
+          >
+            Confirm
+          </Button>
+        </div>
+      </div>
+    );
+  }
 
   return (
     <form
       className="flex flex-col gap-5"
       onSubmit={(e) => {
         e.preventDefault();
-        submit();
+        next();
       }}
     >
       <div className="rounded-[22px] bg-surface-2 px-5 py-4">
         <p className="text-xs text-dim">Available balance</p>
         <p className="font-display text-[28px] font-bold text-accent">{money(balance)}</p>
       </div>
-      <Field label="Amount" error={errors.amount}>
+      <Field label="Amount" error={errors.amount} hint="Please enter the amount you want to withdraw">
         <Input
           value={amount}
           onChange={(e) => {
@@ -233,28 +306,7 @@ function WithdrawForm({ onClose }: { onClose: () => void }) {
           autoFocus
         />
       </Field>
-      <Field
-        label="Bank account"
-        error={errors.bank}
-        hint={bankAccounts.length ? undefined : "Add a bank account first to withdraw."}
-        action={
-          <Link href="/organizer/wallet/bank-accounts/add" className="text-xs font-medium text-accent hover:underline">
-            + Add bank
-          </Link>
-        }
-      >
-        <Select
-          value={bankId}
-          onChange={(e) => {
-            setBankId(e.target.value);
-            if (errors.bank) setErrors((x) => ({ ...x, bank: undefined }));
-          }}
-          options={options}
-          placeholder="Select bank account"
-          className={cn(errors.bank && "border-danger/60")}
-        />
-      </Field>
-      <div className="flex flex-wrap gap-2">
+      <div className="-mt-2 flex flex-wrap gap-2">
         {[25, 50, 100].map((pct) => (
           <button
             key={pct}
@@ -266,8 +318,32 @@ function WithdrawForm({ onClose }: { onClose: () => void }) {
           </button>
         ))}
       </div>
+      <Field
+        label="Withdraw To"
+        error={errors.bank}
+        hint={bankAccounts.length ? undefined : "Add a bank account first to withdraw."}
+        action={
+          <Link href="/organizer/wallet/bank-accounts/add" className="text-xs font-medium text-accent hover:underline">
+            + Add bank
+          </Link>
+        }
+      >
+        <div className="flex max-h-[220px] flex-col gap-2 overflow-y-auto" role="radiogroup">
+          {bankAccounts.map((b) => (
+            <BankChoice
+              key={b.id}
+              bank={b}
+              active={b.id === bankId}
+              onClick={() => {
+                setBankId(b.id);
+                if (errors.bank) setErrors((x) => ({ ...x, bank: undefined }));
+              }}
+            />
+          ))}
+        </div>
+      </Field>
       <Button type="submit" variant="white" size="lg" block>
-        Withdraw
+        Continue
       </Button>
     </form>
   );

@@ -116,3 +116,15 @@ export function strongPassword(p: string) {
 export function isEmail(v: string) {
   return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(v);
 }
+
+/** Stable FNV-1a hash of a string. */
+export function hashString(s: string) {
+  let h = 2166136261;
+  for (const ch of s) h = Math.imul(h ^ ch.charCodeAt(0), 16777619) >>> 0;
+  return h;
+}
+
+/** Figma order numbers look like "#NG2248219". */
+export function orderNumber(id: string) {
+  return `#NG${String(hashString(id) % 10_000_000).padStart(7, "0")}`;
+}

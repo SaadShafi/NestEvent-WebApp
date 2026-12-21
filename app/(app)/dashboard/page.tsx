@@ -13,7 +13,9 @@ import { OrganizerDashboard } from "./_components/organizer-dashboard";
 
 export default function DashboardPage() {
   const role = useNest((s) => s.role);
-  return role === "organizer" ? <OrganizerDashboard /> : <GuestDashboard />;
+  const signedIn = useNest((s) => !!s.user);
+  // visitors browsing without an account always get the guest Home (Figma "Anonymous Browse")
+  return role === "organizer" && signedIn ? <OrganizerDashboard /> : <GuestDashboard />;
 }
 
 function GuestDashboard() {

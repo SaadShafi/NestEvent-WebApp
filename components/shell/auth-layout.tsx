@@ -1,4 +1,5 @@
 import Image from "next/image";
+import Link from "next/link";
 import type { ReactNode } from "react";
 import { NestLogo } from "@/components/ui/nest-logo";
 
@@ -7,7 +8,8 @@ import { NestLogo } from "@/components/ui/nest-logo";
  * black form card on the right. The hero is pinned to the viewport height so it
  * is the same size on every auth screen, however tall the form is.
  */
-export function AuthSplit({ children }: { children: ReactNode }) {
+/** `browse` shows the Figma "Browse Event >" link (Role Selection) for visitors without an account. */
+export function AuthSplit({ children, browse }: { children: ReactNode; browse?: boolean }) {
   return (
     <div className="auth-backdrop grid min-h-screen grid-cols-1 lg:grid-cols-2">
       <div className="relative hidden h-screen overflow-hidden lg:sticky lg:top-0 lg:block">
@@ -21,6 +23,11 @@ export function AuthSplit({ children }: { children: ReactNode }) {
             Make memories
           </p>
         </div>
+        {browse && (
+          <Link href="/dashboard" className="absolute bottom-12 left-12 inline-flex items-center gap-2 text-[17px] font-medium text-white hover:underline xl:left-16">
+            Browse Event <span aria-hidden>›</span>
+          </Link>
+        )}
       </div>
       <div className="relative flex min-w-0 items-center justify-center px-4 py-10 sm:px-8 md:px-12 md:py-12">
         <div className="relative w-full max-w-[520px]">{children}</div>

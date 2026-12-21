@@ -18,7 +18,10 @@ function Inner() {
   const params = useSearchParams();
   const orderId = params.get("order");
   // "View Ticket" opens the purchased ticket itself (first ticket of the order).
-  const firstTicket = useNest((s) => s.orders.find((o) => o.id === orderId)?.tickets[0]);
+  const order = useNest((s) => s.orders.find((o) => o.id === orderId));
+  const firstTicket = order?.tickets[0];
+  // organizer's custom Confirmation Message (Create Event wizard), shown instead of the default line
+  const message = useNest((s) => (order ? s.events.find((e) => e.id === order.eventId)?.confirmationMessage : undefined));
   const ticketHref = orderId ? (firstTicket ? `/tickets/${orderId}/${firstTicket.id}` : `/tickets/${orderId}`) : "/tickets";
   return (
     <SuccessScreen
@@ -29,7 +32,7 @@ function Inner() {
           Successfully
         </>
       }
-      sub="Enjoy Events picked based on your interests and location"
+      sub={message ?? "Enjoy Events picked based on your interests and location"}
       actions={
         <>
           <Button variant="white" href="/dashboard">

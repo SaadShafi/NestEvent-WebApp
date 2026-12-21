@@ -8,6 +8,7 @@ import { Button } from "@/components/ui/button";
 import { FlowPage } from "@/components/shell/flow-layout";
 import { DisplayTitle } from "@/components/ui/primitives";
 import { IconCheck, IconClose } from "@/components/ui/icons";
+import { eventRole } from "@/lib/team-role";
 import { stamp } from "./event-ops";
 
 /* ---------- icons used only by the event-ops screens ---------- */
@@ -160,7 +161,10 @@ export function OpsPage({
   title = "Back",
   asideClassName,
   children,
+  doorManager,
 }: {
+  /** Door Managers may open this screen (Ticket Scanner); every other ops screen is owner / Event Manager only. */
+  doorManager?: boolean;
   id: string;
   width?: "md" | "lg" | "xl";
   /** Text next to the back arrow (Figma uses the screen name on some screens). */
@@ -170,6 +174,8 @@ export function OpsPage({
 }) {
   const hydrated = useNest((s) => s.hydrated);
   const event = useNest((s) => s.events.find((e) => e.id === id));
+  const organizations = useNest((s) => s.organizations);
+  const user = useNest((s) => s.user);
   const back = `/organizer/events/${id}`;
 
   if (!hydrated) {
@@ -186,6 +192,18 @@ export function OpsPage({
           <p className="text-lg text-text">This event no longer exists.</p>
           <Button variant="white" href="/organizer/events">
             Back to My Events
+          </Button>
+        </div>
+      </FlowPage>
+    );
+  }
+  if (!doorManager && eventRole(event, organizations, user) === "Door Manager") {
+    return (
+      <FlowPage title="Back" backHref={back} width={width}>
+        <div className="flex flex-col items-start gap-4">
+          <p className="text-lg text-text">Door Managers can only manage the guest list and scan tickets for this event.</p>
+          <Button variant="white" href={`${back}/scan`}>
+            Open Ticket Scanner
           </Button>
         </div>
       </FlowPage>

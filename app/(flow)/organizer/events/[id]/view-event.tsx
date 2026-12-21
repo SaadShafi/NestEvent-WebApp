@@ -4,16 +4,15 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useState, type ReactNode } from "react";
 import { useNest } from "@/lib/store";
-import type { TicketType } from "@/lib/types";
-import { copyText, uid } from "@/lib/utils";
+import { eventRole } from "@/lib/team-role";
+import type { EventItem, TicketType } from "@/lib/types";
 import { Button } from "@/components/ui/button";
-import { Field, Input } from "@/components/ui/form";
 import { FlowPage } from "@/components/shell/flow-layout";
 import { Modal } from "@/components/ui/primitives";
 import { useToast } from "@/components/ui/toast";
 import {
   IconAnalytics,
-  IconChevronDown,
+  IconCalendar,
   IconChevronRight,
   IconEdit,
   IconLink,
@@ -23,9 +22,8 @@ import {
 import { EventHero, EventOverview, HeroPill } from "../../_components/event-overview";
 import { TicketEditorModal } from "../../_components/ticket-editor-modal";
 import { useEventOps } from "./_lib/event-ops";
+import { IconFlash } from "@/app/(app)/dashboard/_components/dashboard-icons";
 import { IconCash, IconGift, IconReceipt, IconScan } from "./_lib/ops-ui";
-
-type Panel = "links" | "promo" | null;
 
 const rowIcon = "grid h-12 w-12 shrink-0 place-items-center rounded-full bg-surface text-accent";
 
@@ -46,35 +44,6 @@ function LinkRow({ href, icon, title, sub, badge }: { href: string; icon: ReactN
   );
 }
 
-function ActionRow({
-  icon,
-  title,
-  sub,
-  open,
-  onClick,
-  children,
-}: {
-  icon: ReactNode;
-  title: string;
-  sub: string;
-  open: boolean;
-  onClick: () => void;
-  children: ReactNode;
-}) {
-  return (
-    <div className="overflow-hidden rounded-[28px] bg-surface-2">
-      <button type="button" onClick={onClick} className="flex w-full items-center gap-4 px-5 py-4 text-left transition hover:bg-surface-3/40">
-        <span className="grid h-12 w-12 shrink-0 place-items-center rounded-full bg-surface text-accent">{icon}</span>
-        <span className="flex flex-1 flex-col">
-          <span className="text-[17px] font-medium text-text">{title}</span>
-          <span className="text-sm text-dim">{sub}</span>
-        </span>
-        {open ? <IconChevronDown size={20} className="text-text" /> : <IconChevronRight size={20} className="text-text" />}
-      </button>
-      {open && <div className="animate-fade-in border-t border-border px-5 py-5">{children}</div>}
-    </div>
-  );
-}
 
 export function ViewEvent({ id }: { id: string }) {
   const router = useRouter();
@@ -84,19 +53,13 @@ export function ViewEvent({ id }: { id: string }) {
   const setDraft = useNest((s) => s.setDraft);
   const deleteEvent = useNest((s) => s.deleteEvent);
   const updateEvent = useNest((s) => s.updateEvent);
+  const organizations = useNest((s) => s.organizations);
+  const user = useNest((s) => s.user);
   const { refunds } = useEventOps(event);
   const pendingRefunds = refunds.filter((r) => r.status === "pending").length;
 
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [editing, setEditing] = useState<TicketType | null>(null);
-  const [panel, setPanel] = useState<Panel>(null);
-  const [links, setLinks] = useState([
-    { id: "l1", label: "Instagram bio", url: `https://nest.app/e/${id}?ref=ig`, clicks: 412 },
-    { id: "l2", label: "Email campaign", url: `https://nest.app/e/${id}?ref=email`, clicks: 187 },
-  ]);
-  const [promos, setPromos] = useState<{ id: string; code: string; off: number; uses: number }[]>([]);
-  const [promoCode, setPromoCode] = useState("");
-  const [promoOff, setPromoOff] = useState(10);
 
   if (!hydrated) {
     return (
@@ -118,6 +81,9 @@ export function ViewEvent({ id }: { id: string }) {
     );
   }
 
+  // Figma "View Event - Door Manager": event info + Ticket Scanner only
+  if (eventRole(event, organizations, user) === "Door Manager") return <DoorManagerView event={event} />;
+
   const onEdit = () => {
     setDraft({ ...event, step: 1 });
     router.push("/organizer/events/new/details");
@@ -127,14 +93,6 @@ export function ViewEvent({ id }: { id: string }) {
     setConfirmDelete(false);
     toast("Event deleted", "success");
     router.push("/organizer/events");
-  };
-  const addPromo = () => {
-    const code = promoCode.trim().toUpperCase();
-    if (!code) return toast("Enter a promo code", "error");
-    if (promos.some((p) => p.code === code)) return toast("That code already exists", "error");
-    setPromos((p) => [{ id: uid("pc"), code, off: promoOff, uses: 0 }, ...p]);
-    setPromoCode("");
-    toast(`Promo code ${code} created`, "success");
   };
 
   return (
@@ -183,75 +141,36 @@ export function ViewEvent({ id }: { id: string }) {
                 sub="Revenue, Tickets Sold, Page Visits"
               />
 
-              <ActionRow
+              <LinkRow
+                href={`/organizer/events/${event.id}/tracking-links`}
                 icon={<IconLink size={22} />}
                 title="Tracking Links"
                 sub="Track clicks, sales & revenue"
-                open={panel === "links"}
-                onClick={() => setPanel(panel === "links" ? null : "links")}
-              >
-                <div className="flex flex-col gap-3">
-                  {links.map((l) => (
-                    <div key={l.id} className="flex items-center gap-3 rounded-[18px] bg-surface px-4 py-3">
-                      <div className="flex min-w-0 flex-1 flex-col">
-                        <span className="text-sm font-medium text-text">{l.label}</span>
-                        <span className="truncate text-xs text-dim">{l.url}</span>
-                      </div>
-                      <span className="text-xs text-muted">{l.clicks} clicks</span>
-                      <Button
-                        variant="ghost"
-                        size="sm"
-                        onClick={async () => {
-                          const ok = await copyText(l.url);
-                          setLinks((ls) => ls.map((x) => (x.id === l.id ? { ...x, clicks: x.clicks + 1 } : x)));
-                          toast(ok ? "Link copied" : "Could not copy link", ok ? "success" : "error");
-                        }}
-                      >
-                        Copy
-                      </Button>
-                    </div>
-                  ))}
-                </div>
-              </ActionRow>
-
-              <ActionRow
+              />
+              <LinkRow
+                href={`/organizer/events/${event.id}/promo`}
                 icon={<IconPromo size={22} />}
                 title="Promo Code"
                 sub="Manage discounts and performance"
-                open={panel === "promo"}
-                onClick={() => setPanel(panel === "promo" ? null : "promo")}
-              >
-                <div className="flex flex-col gap-4">
-                  <div className="grid grid-cols-[1fr_110px_auto] items-end gap-2">
-                    <Field label="Code">
-                      <Input value={promoCode} onChange={(e) => setPromoCode(e.target.value)} placeholder="SUMMER25" />
-                    </Field>
-                    <Field label="% Off">
-                      <Input type="number" min={1} max={100} value={promoOff} onChange={(e) => setPromoOff(Number(e.target.value))} />
-                    </Field>
-                    <Button variant="primary" onClick={addPromo}>
-                      Create
-                    </Button>
-                  </div>
-                  {promos.length === 0 ? (
-                    <p className="text-sm text-dim">No promo codes yet.</p>
-                  ) : (
-                    <ul className="flex flex-col gap-2">
-                      {promos.map((p) => (
-                        <li key={p.id} className="flex items-center justify-between rounded-[18px] bg-surface px-4 py-3 text-sm">
-                          <span className="font-semibold tracking-wide text-text">{p.code}</span>
-                          <span className="text-accent">{p.off}% off</span>
-                          <span className="text-dim">{p.uses} uses</span>
-                          <button type="button" onClick={() => setPromos((ps) => ps.filter((x) => x.id !== p.id))} className="text-danger hover:underline">
-                            Remove
-                          </button>
-                        </li>
-                      ))}
-                    </ul>
-                  )}
-                </div>
-              </ActionRow>
-
+              />
+              <LinkRow
+                href={`/organizer/events/${event.id}/door-sales${event.doorSales?.enabled ? "/dashboard" : ""}`}
+                icon={<IconCash size={22} />}
+                title="Door Sales (In-Person)"
+                sub={event.doorSales?.enabled ? "Sell tickets at the venue · On" : "Sell tickets at the venue"}
+              />
+              <LinkRow
+                href={`/organizer/events/${event.id}/validity`}
+                icon={<IconCalendar size={22} />}
+                title="Ticket Validity"
+                sub={event.validity?.enabled ? `${event.validity.rules.length} rule${event.validity.rules.length === 1 ? "" : "s"} · On` : "Set when tickets can be used"}
+              />
+              <LinkRow
+                href={`/organizer/marketing/boost/new?event=${event.id}`}
+                icon={<IconFlash size={22} />}
+                title="Boost Event"
+                sub={event.boosted ? "Boosted · boost again" : "Paid discovery priority"}
+              />
               <LinkRow
                 href={`/organizer/events/${event.id}/scan`}
                 icon={<IconScan size={22} />}
@@ -302,6 +221,37 @@ export function ViewEvent({ id }: { id: string }) {
           toast("Ticket type updated", "success");
         }}
       />
+    </FlowPage>
+  );
+}
+
+function DoorManagerView({ event }: { event: EventItem }) {
+  return (
+    <FlowPage title="Back" backHref="/organizer/events" width="xl">
+      <div className="flex flex-col gap-10">
+        <EventHero
+          cover={event.cover}
+          poster={event.flyer ?? event.cover}
+          cta={
+            <Button variant="white" href={`/organizer/events/${event.id}/attendees`} className="min-w-[160px]">
+              Attendees
+            </Button>
+          }
+        />
+        <EventOverview
+          event={event}
+          detailsLabel="Event Details"
+          hideTickets
+          rightExtra={
+            <div className="flex flex-col gap-3">
+              <Button variant="white" size="lg" block href={`/organizer/events/${event.id}/scan`} icon={<IconScan size={20} />}>
+                Ticket Scanner
+              </Button>
+              <p className="text-center text-xs text-dim">You are a Door Manager for {event.organizerName}: guest list and ticket scanning only.</p>
+            </div>
+          }
+        />
+      </div>
     </FlowPage>
   );
 }

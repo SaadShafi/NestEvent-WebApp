@@ -178,7 +178,10 @@ export function EventOverview({
   onUseMyLocation,
   rightExtra,
   footer,
+  hideTickets,
 }: {
+  /** Door Manager view (Figma "View Event - Door Manager") has no ticket types. */
+  hideTickets?: boolean;
   event: OverviewEvent;
   detailsLabel?: string;
   onEditTicket?: (t: TicketType) => void;
@@ -227,7 +230,7 @@ export function EventOverview({
           </p>
         </div>
 
-        <div className="flex flex-col gap-4">
+        <div className={hideTickets ? "hidden" : "flex flex-col gap-4"}>
           <h3 className="text-[19px] font-semibold text-text">Choose Ticket Type</h3>
           {tickets.length === 0 ? (
             <p className="rounded-[24px] bg-surface-2 px-6 py-6 text-sm text-dim">No ticket types yet.</p>

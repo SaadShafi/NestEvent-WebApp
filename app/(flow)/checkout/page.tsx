@@ -5,16 +5,17 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useMemo, useState, type ReactNode } from "react";
 import { formatEventDate, money } from "@/lib/data";
+import { applyPromo as checkPromo } from "@/lib/marketing";
+import { orderTotals } from "@/lib/pricing";
 import { useNest } from "@/lib/store";
 import { cn } from "@/lib/utils";
 import { FlowPage } from "@/components/shell/flow-layout";
 import { Button } from "@/components/ui/button";
+import { CheckoutSteps } from "@/components/ui/checkout-steps";
 import { IconAppleLogo, IconCheckCircle, IconChevronDown, IconEdit, IconGoogleLogo, IconMastercard, IconPlus, IconTrash } from "@/components/ui/icons";
 import { EmptyState, Modal } from "@/components/ui/primitives";
 import { useToast } from "@/components/ui/toast";
 
-const TAX_RATE = 0.0102;
-const PROMOS: Record<string, number> = { NEST10: 0.1, EARLY25: 0.25 };
 
 type Brand = "mastercard" | "paypal" | "stripe" | "applepay" | "googlepay";
 const PAYMENT_METHODS: { id: string; brand: Brand; label: string; meta: string }[] = [
@@ -44,34 +45,26 @@ export default function CheckoutPage() {
   const event = useNest((s) => (s.cart ? s.events.find((e) => e.id === s.cart!.eventId) : undefined));
   const addresses = useNest((s) => s.addresses);
   const clearCart = useNest((s) => s.clearCart);
-  const placeOrder = useNest((s) => s.placeOrder);
+  const myOrders = useNest((s) => s.orders);
 
   const [promo, setPromo] = useState("");
   const [promoCode, setPromoCode] = useState<string | null>(null);
   const [promoError, setPromoError] = useState<string>();
   const [methodId, setMethodId] = useState(PAYMENT_METHODS[0].id);
   const [picker, setPicker] = useState(false);
-  const [placing, setPlacing] = useState(false);
 
   const addressIndex = Math.max(0, addresses.findIndex((a) => a.isDefault));
   const address = addresses[addressIndex];
   const method = PAYMENT_METHODS.find((m) => m.id === methodId) ?? PAYMENT_METHODS[0];
-  const discount = promoCode ? PROMOS[promoCode] : 0;
+  // organizer promo codes (Marketing Hub) — re-checked as the cart changes
+  const usedByMe = (code: string) => myOrders.filter((o) => o.eventId === event?.id && o.promo === code).length;
+  const promoResult = promoCode && event && cart ? checkPromo(event, promoCode, cart.lines, usedByMe(promoCode)) : null;
+  const discount = promoResult?.fraction ?? 0;
 
-  const totals = useMemo(() => {
-    const lines = cart?.lines ?? [];
-    const priceOf = (id: string) => event?.ticketTypes.find((t) => t.id === id)?.price ?? 0;
-    const quantity = lines.reduce((n, l) => n + l.qty, 0);
-    const subtotal = lines.reduce((n, l) => n + l.qty * priceOf(l.ticketTypeId), 0);
-    const discountAmt = Math.round(subtotal * discount * 100) / 100;
-    const tax = Math.round((subtotal - discountAmt) * TAX_RATE * 100) / 100;
-    const total = Math.round((subtotal - discountAmt + tax) * 100) / 100;
-    return { quantity, subtotal, discountAmt, tax, total };
-  }, [cart, event, discount]);
+  const totals = useMemo(() => orderTotals(event, cart?.lines ?? [], discount), [cart, event, discount]);
+  const hasQuestions = (event?.questions ?? []).length > 0;
 
   if (!cart || !event || totals.quantity === 0) {
-    // placing the order clears the cart — don't flash the empty state while navigating to success
-    if (placing) return <div className="grid min-h-screen place-items-center text-dim">Placing order…</div>;
     return (
       <FlowPage title="Checkout" backHref="/dashboard" width="md">
         <EmptyState title="Your cart is empty" sub="Pick an event and add tickets to check out." action={<Button href="/dashboard">Explore events</Button>} />
@@ -82,7 +75,8 @@ export default function CheckoutPage() {
   const applyPromo = () => {
     const code = promo.trim().toUpperCase();
     if (!code) return setPromoError("Enter a promo code");
-    if (!(code in PROMOS)) return setPromoError("Invalid promo code");
+    const res = checkPromo(event, code, cart.lines, usedByMe(code));
+    if (res.error) return setPromoError(res.error);
     setPromoError(undefined);
     setPromoCode(code);
     toast(`Promo ${code} applied`, "success");
@@ -96,33 +90,30 @@ export default function CheckoutPage() {
 
   const place = () => {
     if (!address) {
-      toast("Add a delivery address to continue", "error");
+      toast("Add your billing details to continue", "error");
       router.push("/checkout/address");
       return;
     }
-    setPlacing(true);
-    const order = placeOrder(address, discount);
-    if (!order) {
-      setPlacing(false);
-      toast("Could not place the order", "error");
-      return;
-    }
-    router.push(`/checkout/success?order=${order.id}`);
+    // Figma: Checkout → Terms of Service → Complete Purchase
+    const q = new URLSearchParams({ method: methodId });
+    if (discount > 0 && promoCode) q.set("promo", promoCode);
+    router.push(`/checkout/terms?${q.toString()}`);
   };
 
   const perPerson = totals.total / totals.quantity;
 
   return (
-    <FlowPage title="Checkout" backHref={`/events/${event.id}/checkout`} width="full">
+    <FlowPage title="Checkout" backHref={hasQuestions ? `/events/${event.id}/checkout/information` : `/events/${event.id}/checkout`} width="full">
+      <CheckoutSteps current={2} skipInfo={!hasQuestions} className="mb-10" />
       <div className="grid grid-cols-1 items-start gap-8 lg:grid-cols-[minmax(0,1fr)_minmax(0,460px)] xl:gap-16">
         {/* Left: address + order */}
         <div className="flex flex-col gap-4">
-          <SectionLabel>Delivery Address</SectionLabel>
+          <SectionLabel>Billing Details</SectionLabel>
           <Link
             href="/checkout/address"
             className="flex h-14 items-center gap-3 rounded-full bg-surface pl-5 pr-2 text-[15px] text-muted transition hover:bg-surface-3"
           >
-            <span className="flex-1">Add Delivery Address</span>
+            <span className="flex-1">Add Billing Details</span>
             <span className="grid h-10 w-10 place-items-center rounded-full bg-accent text-white">
               <IconPlus size={18} />
             </span>
@@ -131,7 +122,7 @@ export default function CheckoutPage() {
             <div className="relative flex flex-col gap-1 rounded-[24px] bg-surface-2 px-5 py-4 pr-16">
               <div className="flex items-center gap-2">
                 <span className="truncate text-[17px] font-semibold text-text">{address.fullName}</span>
-                <span className="shrink-0 rounded-full bg-accent px-2.5 py-0.5 text-[11px] font-medium text-white">{address.label}</span>
+                {address.isDefault && <span className="shrink-0 rounded-full bg-accent px-2.5 py-0.5 text-[11px] font-medium text-white">Default</span>}
               </div>
               <span className="text-[13px] text-muted">
                 {address.dialCode} {address.phone}
@@ -144,7 +135,7 @@ export default function CheckoutPage() {
               <Link
                 href={`/checkout/address?edit=${addressIndex}`}
                 className="absolute right-4 top-4 grid h-9 w-9 place-items-center rounded-full bg-accent text-white transition hover:brightness-110"
-                aria-label="Edit address"
+                aria-label="Edit billing details"
               >
                 <IconEdit size={15} />
               </Link>
@@ -173,6 +164,9 @@ export default function CheckoutPage() {
             <h2 className="mb-1 text-[22px] font-semibold text-text">Order Summary</h2>
             <Row label="Quantity" value={String(totals.quantity)} />
             <Row label="Tax fee" value={money(totals.tax)} />
+            {totals.fees.map((f) => (
+              <Row key={f.name} label={f.name} value={money(f.amount)} />
+            ))}
             <Row label="Ticket Price" value={money(totals.subtotal)} />
             {promoCode && totals.discountAmt > 0 && <Row label={`Promo ${promoCode}`} value={`-${money(totals.discountAmt)}`} tone="success" />}
             <div className="mt-1 flex items-center justify-between gap-3">
@@ -222,7 +216,7 @@ export default function CheckoutPage() {
                 <span className="text-[13px] font-normal text-muted">/Person</span>
               </span>
             </div>
-            <Button size="lg" onClick={place} loading={placing} className="min-w-[170px] flex-1 sm:flex-none">
+            <Button size="lg" onClick={place} className="min-w-[170px] flex-1 sm:flex-none">
               Place Order
             </Button>
           </div>

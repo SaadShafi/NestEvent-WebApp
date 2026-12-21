@@ -121,17 +121,37 @@ function DetailsForm({ draft, patch }: { draft: DraftEvent; patch: (p: Partial<D
     router.push(WIZARD.aiFlyer);
   };
 
-  return (
-    <div className="flex flex-col gap-8 lg:flex-row lg:items-start">
-      <form
-        className="flex w-full max-w-[520px] flex-col gap-6"
-        onSubmit={(e) => {
-          e.preventDefault();
-          next();
-        }}
-      >
-        <DisplayTitle sub="Event identity and organizer">Create Event</DisplayTitle>
-
+  const isEdit = draft.id.startsWith("ev-");
+  const flyerCard = (
+    <div className="flex flex-col gap-3 rounded-[24px] bg-surface-2 p-4">
+          <h3 className="text-sm font-semibold text-text">Event Media & Flyer</h3>
+          <input ref={flyerInput} type="file" accept="image/*" className="hidden" onChange={(e) => uploadFlyer(e.target.files)} />
+          <button
+            type="button"
+            onClick={() => flyerInput.current?.click()}
+            className="flex h-12 items-center gap-2.5 rounded-full bg-accent-gradient px-4 text-left text-xs font-semibold text-white transition hover:brightness-110"
+          >
+            {flyerBusy ? <Spinner className="h-4 w-4 border-white" /> : <IconImage size={18} />}
+            <span className="flex-1">{draft.flyer ? "Flyer uploaded · replace" : "Upload flyer"}</span>
+            {draft.flyer && <IconCheckCircle size={20} className="text-success" />}
+          </button>
+          <button
+            type="button"
+            onClick={goAi}
+            className={cn("flex h-12 items-center gap-2.5 rounded-full bg-surface px-4 text-left text-xs font-semibold text-text transition hover:bg-surface-3")}
+          >
+            <span className="grid h-6 w-6 place-items-center rounded-full bg-surface-3">
+              <IconGrid size={14} />
+            </span>
+            Use AI assistant
+          </button>
+          {draft.flyer && (
+            <MediaThumb src={draft.flyer} size={120} className="mt-1 self-center" onRemove={() => patch({ flyer: undefined, cover: gallery[0] })} />
+          )}
+    </div>
+  );
+  const media = (
+    <>
         <UploadZone
           multiple
           accept="image/*,video/*"
@@ -148,6 +168,10 @@ function DetailsForm({ draft, patch }: { draft: DraftEvent; patch: (p: Partial<D
           </div>
         )}
 
+    </>
+  );
+  const fields = (
+    <>
         <Field label="Event Name" error={errors.title}>
           <Input value={title} onChange={(e) => setTitle(e.target.value)} placeholder="Midnight Garden" invalid={!!errors.title} />
         </Field>
@@ -214,39 +238,49 @@ function DetailsForm({ draft, patch }: { draft: DraftEvent; patch: (p: Partial<D
           <Input value={zipcode} onChange={(e) => setZipcode(e.target.value)} placeholder="Enter" />
         </Field>
 
+    </>
+  );
+  const submit = (e: React.FormEvent) => {
+    e.preventDefault();
+    next();
+  };
+
+  // Figma "Edit Event": one page, two columns — media + Save & Continue on the left, fields on the right.
+  if (isEdit) {
+    return (
+      <form className="flex flex-col gap-8" onSubmit={submit}>
+        <DisplayTitle sub="Update the event identity, date and location">Edit Event</DisplayTitle>
+        <div className="grid grid-cols-1 items-start gap-8 lg:grid-cols-[minmax(0,420px)_minmax(0,1fr)] xl:gap-14">
+          <div className="flex flex-col gap-6 lg:sticky lg:top-12">
+            {media}
+            {flyerCard}
+            <Button type="submit" variant="white" block className="hidden lg:inline-flex">
+              Save &amp; Continue
+            </Button>
+          </div>
+          <div className="flex max-w-[620px] flex-col gap-6">
+            {fields}
+            <Button type="submit" variant="white" block className="mt-2 lg:hidden">
+              Save &amp; Continue
+            </Button>
+          </div>
+        </div>
+      </form>
+    );
+  }
+
+  return (
+    <div className="flex flex-col gap-8 lg:flex-row lg:items-start">
+      <form className="flex w-full max-w-[520px] flex-col gap-6" onSubmit={submit}>
+        <DisplayTitle sub="Event identity and organizer">Create Event</DisplayTitle>
+        {media}
+        {fields}
         <Button type="submit" variant="white" block className="mt-2">
           Next
         </Button>
       </form>
 
-      <aside className="w-full max-w-[300px] shrink-0 lg:sticky lg:top-12 lg:mt-24">
-        <div className="flex flex-col gap-3 rounded-[24px] bg-surface-2 p-4">
-          <h3 className="text-sm font-semibold text-text">Event Media & Flyer</h3>
-          <input ref={flyerInput} type="file" accept="image/*" className="hidden" onChange={(e) => uploadFlyer(e.target.files)} />
-          <button
-            type="button"
-            onClick={() => flyerInput.current?.click()}
-            className="flex h-12 items-center gap-2.5 rounded-full bg-accent-gradient px-4 text-left text-xs font-semibold text-white transition hover:brightness-110"
-          >
-            {flyerBusy ? <Spinner className="h-4 w-4 border-white" /> : <IconImage size={18} />}
-            <span className="flex-1">{draft.flyer ? "Flyer uploaded · replace" : "Upload flyer"}</span>
-            {draft.flyer && <IconCheckCircle size={20} className="text-success" />}
-          </button>
-          <button
-            type="button"
-            onClick={goAi}
-            className={cn("flex h-12 items-center gap-2.5 rounded-full bg-surface px-4 text-left text-xs font-semibold text-text transition hover:bg-surface-3")}
-          >
-            <span className="grid h-6 w-6 place-items-center rounded-full bg-surface-3">
-              <IconGrid size={14} />
-            </span>
-            Use AI assistant
-          </button>
-          {draft.flyer && (
-            <MediaThumb src={draft.flyer} size={120} className="mt-1 self-center" onRemove={() => patch({ flyer: undefined, cover: gallery[0] })} />
-          )}
-        </div>
-      </aside>
+      <aside className="w-full max-w-[300px] shrink-0 lg:sticky lg:top-12 lg:mt-24">{flyerCard}</aside>
     </div>
   );
 }

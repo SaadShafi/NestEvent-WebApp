@@ -10,7 +10,7 @@ import { Modal } from "@/components/ui/primitives";
 import { useToast } from "@/components/ui/toast";
 import { IconEdit, IconTrash } from "@/components/ui/icons";
 import { EventHero, EventOverview, HeroPill } from "../../../_components/event-overview";
-import { useDraft, WIZARD, writeTicketStash } from "../_lib/use-draft";
+import { useDraft, WIZARD, wizardNav, writeTicketStash } from "../_lib/use-draft";
 
 const FALLBACK_COVER = "/images/posters/party.jpg";
 
@@ -24,7 +24,7 @@ export default function ReviewEventPage() {
 
   if (!ready || !draft) {
     return (
-      <FlowPage title="Back" backHref={WIZARD.guestList} width="xl">
+      <FlowPage title="Back" backHref={wizardNav(WIZARD.review, draft).back} width="xl">
         <p className="text-dim">Loading…</p>
       </FlowPage>
     );
@@ -49,7 +49,7 @@ export default function ReviewEventPage() {
   };
 
   return (
-    <FlowPage title="Back" backHref={WIZARD.guestList} width="xl">
+    <FlowPage title="Back" backHref={wizardNav(WIZARD.review, draft).back} width="xl">
       <div className="flex flex-col gap-10">
         <EventHero
           cover={cover}

@@ -12,6 +12,7 @@ export function OrderTickets({ orderId }: { orderId: string }) {
   const order = useNest((s) => s.orders.find((o) => o.id === orderId));
   const event = useNest((s) => (order ? s.events.find((e) => e.id === order.eventId) : undefined));
   const orders = useNest((s) => s.orders);
+  const refunds = useNest((s) => s.refundRequests);
 
   if (!order || !event) {
     return (
@@ -43,6 +44,31 @@ export function OrderTickets({ orderId }: { orderId: string }) {
             <span className="mt-3 text-[16px] font-semibold text-text group-hover:text-accent">View Tickets</span>
           </Link>
         ))}
+
+        {/* Past events → review; upcoming → refund request / its status (one per order). */}
+        <div className="mt-4 flex flex-col gap-3">
+          {event.endDate < new Date().toISOString().slice(0, 10) || event.status === "past" ? (
+            <Button variant="white" size="lg" block href={`/events/${event.id}/review`}>
+              Write a Review
+            </Button>
+          ) : (
+            orders
+              .filter((o) => o.eventId === event.id)
+              .map((o, i, all) => {
+                const r = refunds.find((x) => x.orderId === o.id);
+                const suffix = all.length > 1 ? ` · ${o.tickets.map((t) => t.ticketTypeName).join(", ")}` : "";
+                return r ? (
+                  <Button key={o.id} variant="ghost" size="lg" block href={`/tickets/${o.id}/refund/status`}>
+                    Refund Status{suffix}
+                  </Button>
+                ) : (
+                  <Button key={o.id} variant="outline" size="lg" block href={`/tickets/${o.id}/refund`}>
+                    Request Refund{suffix}
+                  </Button>
+                );
+              })
+          )}
+        </div>
       </div>
     </FlowPage>
   );

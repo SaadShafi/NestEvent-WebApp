@@ -6,6 +6,7 @@ import type {
   Organization,
   Person,
   Post,
+  TicketType,
 } from "./types";
 
 export const AVATARS = [
@@ -164,6 +165,32 @@ const baseTickets = [
   },
 ];
 
+/** VIP sub-tiers shown inside the "VIP Experience" ticket group (Figma Cart / Sell Ticket). */
+export const VIP_TIERS: TicketType[] = [
+  { id: "tt-vip-plus", name: "VIP – Plus", price: 199, quantity: 80, minPerOrder: 1, maxPerOrder: 2, ageRestriction: "21+" },
+  { id: "tt-vip-backstage", name: "VIP – Backstage", price: 299, quantity: 40, minPerOrder: 1, maxPerOrder: 2, ageRestriction: "21+" },
+];
+
+/** Wizard extras seeded on the demo event (ev-1) so the guest Information step, fees, groups etc. have data. */
+export const EV1_EXTRAS: Pick<EventItem, "ticketGroups" | "ticketRules" | "fees" | "questions" | "confirmationMessage"> = {
+  ticketGroups: [
+    { id: "tg-vip", name: "VIP Experience", description: "Premium access tiers", visible: true, ticketIds: ["tt-vip", "tt-vip-plus", "tt-vip-backstage"] },
+  ],
+  ticketRules: [{ id: "tr-1", ticketId: "tt-vip-backstage", dependsOnId: "tt-vip-plus", condition: "sells-out", enabled: true }],
+  fees: [
+    { id: "fee-facility", name: "Facility Fee", kind: "fixed", amount: 2.5, applyTo: "event", enabled: true },
+    { id: "fee-service", name: "Event Service Fee", kind: "percent", amount: 5, applyTo: "event", enabled: true },
+    { id: "fee-security", name: "Security Fee", kind: "fixed", amount: 1, applyTo: "tickets", ticketIds: ["tt-vip"], enabled: false },
+  ],
+  questions: [
+    { id: "q-name", label: "Full Name", type: "text", required: true },
+    { id: "q-gender", label: "Gender", type: "single", options: ["Male", "Female", "Other"], required: true },
+    { id: "q-genres", label: "Which genres do you like? (select all that apply)", type: "multi", options: ["Hip-Hop", "Rap", "R&B", "Pop", "EDM"], required: false },
+    { id: "q-file", label: "Upload ID / File", type: "file", required: false },
+  ],
+  confirmationMessage: "Your tickets are in My Tickets. Doors open at 7:30 PM — bring a valid ID and your QR code.",
+};
+
 const DESCRIPTION =
   "Get ready for an unforgettable experience at New York's biggest rap celebration. From legendary MCs to rising stars, witness electrifying performances, surprise guests and an atmosphere you will never forget. Doors open early, bring your energy and your people.";
 
@@ -193,10 +220,11 @@ export const EVENTS: EventItem[] = [
     location: NY_LOCATION,
     price: 120,
     guests: 50,
-    ticketTypes: baseTickets,
+    ticketTypes: [...baseTickets, ...VIP_TIERS],
     attendance: "ticketed",
     visibility: "public",
     status: "live",
+    ...EV1_EXTRAS,
   },
   {
     id: "ev-2",
@@ -227,7 +255,8 @@ export const EVENTS: EventItem[] = [
     guests: 50,
     ticketTypes: baseTickets,
     attendance: "ticketed",
-    visibility: "public",
+    visibility: "password",
+    password: "nest2026",
     status: "live",
   },
   {
@@ -305,10 +334,10 @@ export const EVENTS: EventItem[] = [
     endTime: "23:30",
     venue: "Kapaemahu Hall",
     location: NY_LOCATION,
-    price: 120,
+    price: 0,
     guests: 50,
     ticketTypes: baseTickets,
-    attendance: "ticketed",
+    attendance: "rsvp",
     visibility: "public",
     status: "live",
   },

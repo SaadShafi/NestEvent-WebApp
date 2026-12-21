@@ -67,7 +67,7 @@ function CreatePost() {
       return;
     }
     const text = caption.trim() || (chosenEvent ? chosenEvent.title : "New post");
-    addPost({
+    const post = addPost({
       authorId: user.id,
       authorName: `${user.firstName} ${user.lastName}`.trim(),
       authorAvatar: user.avatar,
@@ -79,8 +79,8 @@ function CreatePost() {
       eventId: verified ? chosenEvent?.id : undefined,
       verifiedEvent: verified && !!chosenEvent,
     });
-    toast("Post published", "success");
-    router.push("/social");
+    // Figma "Post successfully!"
+    router.push(`/social/posted?id=${post.id}`);
   };
 
   if (step === 1) {

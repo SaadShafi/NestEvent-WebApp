@@ -8,6 +8,7 @@ import { Button } from "@/components/ui/button";
 import { Checkbox, Field, Input, PasswordInput } from "@/components/ui/form";
 import { IconAppleLogo, IconGoogleLogo } from "@/components/ui/icons";
 import { useToast } from "@/components/ui/toast";
+import { takeNext } from "@/lib/auth-next";
 import { useNest } from "@/lib/store";
 import { isEmail } from "@/lib/utils";
 
@@ -26,7 +27,8 @@ export default function SignInPage() {
   const finish = (addr: string) => {
     signIn(addr);
     toast("Welcome back!", "success");
-    router.push(onboarded ? "/dashboard" : "/onboarding/interests");
+    const next = takeNext();
+    router.push(onboarded ? (next ?? "/dashboard") : "/onboarding/interests");
   };
 
   const submit = (e: FormEvent) => {

@@ -33,7 +33,7 @@ const IconBolt = ({ size = 18 }: { size?: number }) => (
 
 export function ScanTickets({ id }: { id: string }) {
   return (
-    <OpsPage id={id} title="Scan Ticket">
+    <OpsPage id={id} title="Scan Ticket" doorManager>
       {(event) => <Scanner event={event} />}
     </OpsPage>
   );

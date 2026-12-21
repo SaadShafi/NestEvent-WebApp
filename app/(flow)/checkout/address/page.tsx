@@ -6,7 +6,7 @@ import { useNest } from "@/lib/store";
 import type { DeliveryAddress, LocationValue } from "@/lib/types";
 import { FlowPage } from "@/components/shell/flow-layout";
 import { Button } from "@/components/ui/button";
-import { Checkbox, Chip, Field, Input, PhoneInput } from "@/components/ui/form";
+import { Checkbox, Field, Input, PhoneInput } from "@/components/ui/form";
 import { LocationInput } from "@/components/ui/location-input";
 import { useToast } from "@/components/ui/toast";
 
@@ -39,7 +39,8 @@ function AddressForm() {
   const [city, setCity] = useState(existing?.city ?? "");
   const [location, setLocation] = useState<LocationValue | null>(existing?.location ?? null);
   const [zipcode, setZipcode] = useState(existing?.zipcode ?? "");
-  const [label, setLabel] = useState<"Home" | "Office">(existing?.label ?? "Home");
+  // Figma "Add Billing Details" has no Home / Office label; keep the stored value for older addresses
+  const label = existing?.label ?? "Home";
   const [isDefault, setIsDefault] = useState(existing?.isDefault ?? true);
   const [errors, setErrors] = useState<Record<string, string>>({});
   const [busy, setBusy] = useState(false);
@@ -59,7 +60,7 @@ function AddressForm() {
     if (phone.replace(/\D/g, "").length < 6) e.phone = "Enter a valid phone number";
     if (!country.trim()) e.country = "Required";
     if (!city.trim()) e.city = "Required";
-    if (!location && !zipcode.trim()) e.location = "Pick a location";
+    if (!location && !zipcode.trim()) e.location = "Enter your address";
     setErrors(e);
     if (Object.keys(e).length) {
       toast("Please complete the highlighted fields", "error");
@@ -79,13 +80,13 @@ function AddressForm() {
     setBusy(true);
     if (existing) updateAddress(editIndex, address);
     else addAddress(address);
-    toast(existing ? "Address updated" : "Address saved", "success");
+    toast(existing ? "Billing details updated" : "Billing details saved", "success");
     // Back to the Checkout screen to review the order and pay.
     router.push(cart && cart.lines.length ? "/checkout" : "/tickets");
   };
 
   return (
-    <FlowPage title={existing ? "Edit Delivery Address" : "Add Delivery Address"} backHref={cart ? "/checkout" : "/dashboard"} width="sm" stacked>
+    <FlowPage title={existing ? "Edit Billing Details" : "Add Billing Details"} backHref={cart ? "/checkout" : "/dashboard"} width="sm" stacked>
       <div className="flex flex-col gap-5">
         <Field label="Full Name" error={errors.fullName}>
           <Input value={fullName} onChange={(e) => setFullName(e.target.value)} placeholder="Enter" invalid={!!errors.fullName} />
@@ -101,22 +102,13 @@ function AddressForm() {
             <Input value={city} onChange={(e) => setCity(e.target.value)} placeholder="City" invalid={!!errors.city} />
           </Field>
         </div>
-        <Field label="Location" error={errors.location}>
-          <LocationInput value={location} onChange={pickLocation} placeholder="Enter Location" />
+        <Field label="Address" error={errors.location}>
+          <LocationInput value={location} onChange={pickLocation} placeholder="Enter Address" />
         </Field>
         <Field label="Zipcode">
           <Input value={zipcode} onChange={(e) => setZipcode(e.target.value)} placeholder="Enter" inputMode="numeric" />
         </Field>
-        <Field label="Select A Label For Effective Delivery">
-          <div className="flex flex-wrap gap-3">
-            {(["Home", "Office"] as const).map((l) => (
-              <Chip key={l} size="lg" active={label === l} removable onClick={() => setLabel(l)}>
-                {l}
-              </Chip>
-            ))}
-          </div>
-        </Field>
-        <Checkbox checked={isDefault} onChange={setIsDefault} label="Make Default Delivery Address" />
+        <Checkbox checked={isDefault} onChange={setIsDefault} label="Save As Default Billing Details" />
         <Button variant="white" size="lg" block onClick={save} loading={busy} className="mt-3">
           Save
         </Button>

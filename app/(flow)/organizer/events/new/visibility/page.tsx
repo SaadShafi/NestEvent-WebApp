@@ -52,7 +52,14 @@ function Picker({ draft, patch }: { draft: DraftEvent; patch: (p: Partial<DraftE
     patch({ visibility: v });
   };
 
+  const invited = draft.invitedGuests ?? [];
+
   const next = () => {
+    if (value === "invite-only" && invited.length === 0) {
+      toast("Invite at least one guest to an invite-only event", "error");
+      router.push(WIZARD.inviteGuests);
+      return;
+    }
     if (value === "password" && !password) {
       toast("Set a password for a password-protected event", "error");
       editPassword();
@@ -66,7 +73,8 @@ function Picker({ draft, patch }: { draft: DraftEvent; patch: (p: Partial<DraftE
     <>
       <div className="flex flex-col gap-3">
         {OPTIONS.map((o) => {
-          const expanded = o.value === "password" && value === "password";
+          const inviteOpen = o.value === "invite-only" && value === "invite-only";
+          const expanded = (o.value === "password" && value === "password") || inviteOpen;
           return (
             <div
               key={o.value}
@@ -80,7 +88,30 @@ function Picker({ draft, patch }: { draft: DraftEvent; patch: (p: Partial<DraftE
                 <span className="min-w-0 flex-1 text-[16px] text-text sm:text-[17px]">{o.label}</span>
                 <Toggle checked={value === o.value} onChange={(v) => select(v ? o.value : "public")} label={o.label} className="mr-2" />
               </div>
-              {expanded && (
+              {inviteOpen && (
+                <div className="px-1">
+                  <div className="flex items-center gap-2 sm:gap-3">
+                    <button
+                      type="button"
+                      onClick={() => router.push(WIZARD.inviteGuests)}
+                      className="flex h-13 min-w-0 flex-1 items-center rounded-full bg-bg pl-5 pr-3 text-left text-[14px] transition hover:bg-surface"
+                    >
+                      <span className={cn("min-w-0 flex-1 truncate", invited.length ? "text-text" : "text-dim")}>
+                        {invited.length ? `${invited.length} ${invited.length === 1 ? "guest" : "guests"} invited` : "No guests invited yet"}
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => router.push(WIZARD.inviteGuests)}
+                      className="h-13 shrink-0 rounded-full border border-accent px-5 text-[14px] font-semibold text-accent transition hover:bg-accent/10 sm:px-7"
+                    >
+                      {invited.length ? "Edit" : "Invite"}
+                    </button>
+                  </div>
+                  <p className="mt-3 text-center text-xs text-muted">Only invited guests can see and book this event</p>
+                </div>
+              )}
+              {expanded && !inviteOpen && (
                 <div className="px-1">
                   <div className="flex items-center gap-2 sm:gap-3">
                     {password ? (

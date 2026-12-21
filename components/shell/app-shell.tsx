@@ -22,6 +22,7 @@ import { Avatar } from "@/components/ui/primitives";
 import { NestLogo } from "@/components/ui/nest-logo";
 import { LocationInput } from "@/components/ui/location-input";
 import { CreateMenu } from "@/components/shell/create-menu";
+import { LogoutModal } from "@/components/shell/logout-modal";
 
 const NAV = [
   { href: "/dashboard", label: "Dashboard", icon: IconDashboard, roles: ["guest", "organizer"] },
@@ -33,23 +34,28 @@ const NAV = [
   { href: "/account", label: "Account", icon: IconUser, roles: ["guest", "organizer"] },
 ];
 
+/** Pages a visitor can browse without an account (Figma "Anonymous Browse"). */
+const BROWSE = ["/dashboard", "/search"];
+
 export function AppShell({ children }: { children: ReactNode }) {
   const pathname = usePathname();
   const router = useRouter();
-  const { user, role, signOut, hydrated, notifications, markNotificationsRead, currentLocation, setCurrentLocation } = useNest();
+  const { user, role, hydrated, notifications, markNotificationsRead, currentLocation, setCurrentLocation } = useNest();
   const [notifOpen, setNotifOpen] = useState(false);
   const [userOpen, setUserOpen] = useState(false);
   const [locOpen, setLocOpen] = useState(false);
   const [createOpen, setCreateOpen] = useState(false);
+  const [logoutOpen, setLogoutOpen] = useState(false);
   const [q, setQ] = useState("");
   const [mobileNav, setMobileNav] = useState(false);
   const notifRef = useRef<HTMLDivElement>(null);
   const userRef = useRef<HTMLDivElement>(null);
   const locRef = useRef<HTMLDivElement>(null);
 
+  const browsing = BROWSE.some((p) => pathname === p || pathname.startsWith(p + "/"));
   useEffect(() => {
-    if (hydrated && !user) router.replace("/auth/role");
-  }, [hydrated, user, router]);
+    if (hydrated && !user && !browsing) router.replace("/auth/role");
+  }, [hydrated, user, browsing, router]);
 
   useEffect(() => {
     const onDoc = (e: MouseEvent) => {
@@ -69,12 +75,12 @@ export function AppShell({ children }: { children: ReactNode }) {
     setMobileNav(false);
   }
 
-  if (!hydrated || !user) {
+  if (!hydrated || (!user && !browsing)) {
     return <div className="grid min-h-screen place-items-center text-dim">Loading…</div>;
   }
 
   const unread = notifications.filter((n) => !n.read).length;
-  const nav = NAV.filter((n) => n.roles.includes(role));
+  const nav = user ? NAV.filter((n) => n.roles.includes(role)) : NAV.filter((n) => BROWSE.includes(n.href));
 
   const sidebar = (
     <aside className="flex h-full w-[var(--sidebar-w)] max-w-[85vw] flex-col justify-between overflow-y-auto bg-bg px-6 pb-8 pt-3">
@@ -97,6 +103,7 @@ export function AppShell({ children }: { children: ReactNode }) {
           );
         })}
         {/* Create popup: Post / verified event post (+ event & organization for organizers) */}
+        {user && (
         <button
           type="button"
           onClick={() => setCreateOpen(true)}
@@ -104,17 +111,27 @@ export function AppShell({ children }: { children: ReactNode }) {
         >
           <IconPlus size={20} /> Create
         </button>
+        )}
       </nav>
-      <button
-        type="button"
-        onClick={() => {
-          signOut();
-          router.push("/auth/role");
-        }}
-        className="flex h-[52px] items-center gap-3 rounded-[14px] bg-[#1a120c] px-5 text-sm font-medium text-accent transition hover:bg-[#241810]"
-      >
-        <IconLogout size={18} /> Log-Out
-      </button>
+      {user ? (
+        <button
+          type="button"
+          onClick={() => setLogoutOpen(true)}
+          className="flex h-[52px] items-center gap-3 rounded-[14px] bg-[#1a120c] px-5 text-sm font-medium text-accent transition hover:bg-[#241810]"
+        >
+          <IconLogout size={18} /> Log-Out
+        </button>
+      ) : (
+        <div className="flex flex-col gap-2">
+          <p className="px-1 text-xs text-dim">Sign in to buy tickets, RSVP, post and message.</p>
+          <Link
+            href="/auth/role"
+            className="flex h-[52px] items-center justify-center rounded-[14px] bg-accent-gradient px-5 text-sm font-semibold text-white"
+          >
+            Sign In
+          </Link>
+        </div>
+      )}
     </aside>
   );
 
@@ -170,6 +187,12 @@ export function AppShell({ children }: { children: ReactNode }) {
               </div>
             )}
           </div>
+          {!user ? (
+            <Link href="/auth/role" className="inline-flex h-11 items-center rounded-full bg-accent-gradient px-6 text-sm font-semibold text-white">
+              Sign In
+            </Link>
+          ) : (
+          <>
           <div ref={notifRef} className="relative">
             <button
               type="button"
@@ -190,11 +213,23 @@ export function AppShell({ children }: { children: ReactNode }) {
             {notifOpen && (
               <div className="absolute -right-12 top-[calc(100%+8px)] w-[min(340px,calc(100vw-32px))] rounded-[24px] border border-border bg-[#141414] p-3 shadow-2xl sm:right-0">
                 <p className="px-2 pb-2 text-sm font-semibold text-text">Notifications</p>
-                {notifications.map((n) => (
-                  <div key={n.id} className="rounded-[14px] px-3 py-2.5 text-sm text-muted hover:bg-surface">
-                    {n.text}
-                  </div>
-                ))}
+                {notifications.map((n) =>
+                  n.href ? (
+                    <Link
+                      key={n.id}
+                      href={n.href}
+                      onClick={() => setNotifOpen(false)}
+                      className="block rounded-[14px] px-3 py-2.5 text-sm text-text hover:bg-surface"
+                    >
+                      {n.text}
+                      <span className="mt-0.5 block text-xs font-medium text-accent">View invitation →</span>
+                    </Link>
+                  ) : (
+                    <div key={n.id} className="rounded-[14px] px-3 py-2.5 text-sm text-muted hover:bg-surface">
+                      {n.text}
+                    </div>
+                  ),
+                )}
               </div>
             )}
           </div>
@@ -231,8 +266,8 @@ export function AppShell({ children }: { children: ReactNode }) {
                 <button
                   type="button"
                   onClick={() => {
-                    signOut();
-                    router.push("/auth/role");
+                    setUserOpen(false);
+                    setLogoutOpen(true);
                   }}
                   className="block w-full rounded-[12px] px-3 py-2.5 text-left text-sm text-accent hover:bg-surface"
                 >
@@ -241,6 +276,8 @@ export function AppShell({ children }: { children: ReactNode }) {
               </div>
             )}
           </div>
+          </>
+          )}
         </div>
       </header>
       <div className="flex flex-1">
@@ -254,6 +291,7 @@ export function AppShell({ children }: { children: ReactNode }) {
         <main className="min-w-0 flex-1 px-4 pb-16 pt-8 md:px-6 md:pb-20 lg:px-8">{children}</main>
       </div>
       <CreateMenu open={createOpen} onClose={() => setCreateOpen(false)} />
+      <LogoutModal open={logoutOpen} onClose={() => setLogoutOpen(false)} />
     </div>
   );
 }

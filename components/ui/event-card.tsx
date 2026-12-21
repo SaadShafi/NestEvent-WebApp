@@ -66,7 +66,7 @@ export function EventCard({
             <IconCalendar size={16} />
             {formatEventDate(event)}
           </span>
-          <span className="text-[17px] font-semibold text-text">{money(event.price)}</span>
+          <span className="text-[17px] font-semibold text-text">{event.attendance === "rsvp" && !event.price ? "Free" : money(event.price)}</span>
         </div>
       </div>
     </Link>

@@ -12,6 +12,7 @@ type Tab = "upcoming" | "past";
 export default function TicketsPage() {
   const orders = useNest((s) => s.orders);
   const events = useNest((s) => s.events);
+  const rsvps = useNest((s) => s.rsvps);
   const [tab, setTab] = useState<Tab>("upcoming");
 
   const today = new Date().toISOString().slice(0, 10);
@@ -24,8 +25,19 @@ export default function TicketsPage() {
         if (!r.event || seen.has(r.event.id)) return false;
         seen.add(r.event.id);
         return true;
-      });
-  }, [orders, events]);
+      })
+      .map((r) => ({ key: r.order.id, event: r.event }))
+      .concat(
+        // RSVP'd events sit next to purchased ones
+        rsvps
+          .map((r) => ({ key: `rsvp-${r.eventId}`, event: events.find((e) => e.id === r.eventId) }))
+          .filter((r): r is { key: string; event: NonNullable<(typeof events)[number]> } => {
+            if (!r.event || seen.has(r.event.id)) return false;
+            seen.add(r.event.id);
+            return true;
+          }),
+      );
+  }, [orders, events, rsvps]);
   const upcoming = rows.filter((r) => r.event.startDate >= today);
   const past = rows.filter((r) => r.event.startDate < today);
   const list = tab === "upcoming" ? upcoming : past;
@@ -57,7 +69,7 @@ export default function TicketsPage() {
       ) : (
         <div className="flex flex-wrap gap-6">
           {list.map((r) => (
-            <EventCard key={r.order.id} event={r.event} href={`/events/${r.event.id}`} />
+            <EventCard key={r.key} event={r.event} href={`/events/${r.event.id}`} />
           ))}
         </div>
       )}

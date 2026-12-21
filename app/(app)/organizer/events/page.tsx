@@ -3,6 +3,7 @@
 import { useRouter } from "next/navigation";
 import { useMemo, useState } from "react";
 import { useNest } from "@/lib/store";
+import { eventRole } from "@/lib/team-role";
 import type { EventItem } from "@/lib/types";
 import { uid } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
@@ -18,8 +19,6 @@ const TABS: { value: Tab; label: string }[] = [
   { value: "past", label: "Past" },
 ];
 
-const MY_ORG = "org-nightbloom";
-
 function isPast(e: EventItem, today: string) {
   return e.status === "past" || e.endDate < today;
 }
@@ -29,10 +28,13 @@ export default function MyEventsPage() {
   const role = useNest((s) => s.role);
   const setRole = useNest((s) => s.setRole);
   const events = useNest((s) => s.events);
+  const organizations = useNest((s) => s.organizations);
+  const user = useNest((s) => s.user);
   const setDraft = useNest((s) => s.setDraft);
   const [tab, setTab] = useState<Tab>("live");
 
-  const mine = useMemo(() => events.filter((e) => e.ownerId === "me" || e.organizationId === MY_ORG), [events]);
+  // own events + events of organizations the user joined as Event / Door Manager
+  const mine = useMemo(() => events.filter((e) => eventRole(e, organizations, user)), [events, organizations, user]);
   const today = new Date().toISOString().slice(0, 10);
   const shown = useMemo(() => {
     if (tab === "draft") return mine.filter((e) => e.status === "draft");

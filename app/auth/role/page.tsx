@@ -1,6 +1,7 @@
 "use client";
 
 import Image from "next/image";
+import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useEffect, useState } from "react";
 import { AuthSplit } from "@/components/shell/auth-layout";
@@ -45,7 +46,7 @@ export default function RolePage() {
   };
 
   return (
-    <AuthSplit>
+    <AuthSplit browse={!user}>
       <div className="flex flex-col items-center">
         <NestLogo priority className="mb-5 h-16 md:h-20" />
         <h1 className="text-center font-display text-[30px] font-extrabold text-text sm:text-[34px]">Select Your Role</h1>
@@ -85,6 +86,11 @@ export default function RolePage() {
         >
           Get Started
         </button>
+        {!user && (
+          <Link href="/dashboard" className="mt-5 text-sm font-medium text-muted hover:text-text lg:hidden">
+            Browse events without an account ›
+          </Link>
+        )}
       </div>
     </AuthSplit>
   );

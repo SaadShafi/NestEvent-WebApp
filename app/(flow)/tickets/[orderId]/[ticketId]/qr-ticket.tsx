@@ -3,6 +3,8 @@
 import Image from "next/image";
 import { money } from "@/lib/data";
 import { useNest } from "@/lib/store";
+import { formatValidity, ticketValidity } from "@/lib/ticket-validity";
+import { cn } from "@/lib/utils";
 import { FlowPage } from "@/components/shell/flow-layout";
 import { Button } from "@/components/ui/button";
 import { IconVerified } from "@/components/ui/icons";
@@ -19,6 +21,7 @@ export function QrTicket({ orderId, ticketId }: { orderId: string; ticketId: str
   const order = useNest((s) => s.orders.find((o) => o.id === orderId));
   const event = useNest((s) => (order ? s.events.find((e) => e.id === order.eventId) : undefined));
   const ticket = order?.tickets.find((t) => t.id === ticketId);
+  const refunded = useNest((s) => s.refundRequests.some((r) => r.orderId === orderId && r.status === "refunded"));
 
   if (!order || !event || !ticket) {
     return (
@@ -32,6 +35,9 @@ export function QrTicket({ orderId, ticketId }: { orderId: string; ticketId: str
     .filter(Boolean)
     .join(", in ");
   const cost = ticket.qty * ticket.unitPrice;
+  // Organizer Ticket Validity rules (Figma "My Ticket" Valid / Expired)
+  const validity = refunded ? null : ticketValidity(event, ticket.ticketTypeId, order.createdAt);
+  const dateOnly = validity?.rule.type === "date";
 
   return (
     <FlowPage title="Ticket" backHref={`/tickets/${order.id}`} width="sm" stacked>
@@ -67,6 +73,39 @@ export function QrTicket({ orderId, ticketId }: { orderId: string; ticketId: str
             <p className="font-mono text-[11px] tracking-wider text-dim">{ticket.code}</p>
           </div>
         </div>
+
+        {validity && (
+          <div className="flex flex-col gap-3 rounded-[24px] bg-surface-2 px-5 py-4">
+            <div className="flex items-center justify-between gap-3">
+              <span className="text-[15px] font-semibold text-text">Ticket Validity</span>
+              <span
+                className={cn(
+                  "inline-flex h-7 items-center rounded-full px-3 text-xs font-semibold",
+                  validity.state === "valid" && "bg-success/15 text-success",
+                  validity.state === "expired" && "bg-danger/15 text-danger",
+                  validity.state === "upcoming" && "bg-accent/15 text-accent",
+                )}
+              >
+                {validity.state === "valid" ? "Valid" : validity.state === "expired" ? "Expired" : "Not valid yet"}
+              </span>
+            </div>
+            <div className="grid grid-cols-2 gap-3 text-sm">
+              <div className="flex flex-col">
+                <span className="text-xs text-dim">Valid from</span>
+                <span className="text-text">{formatValidity(validity.from, dateOnly)}</span>
+              </div>
+              <div className="flex flex-col">
+                <span className="text-xs text-dim">Valid until</span>
+                <span className={validity.state === "expired" ? "text-danger" : "text-text"}>{formatValidity(validity.until, dateOnly)}</span>
+              </div>
+            </div>
+            {validity.state === "expired" && <p className="text-sm text-danger">This ticket has expired and is no longer valid for entry.</p>}
+          </div>
+        )}
+
+        {refunded && (
+          <p className="rounded-[20px] bg-[#2a1616] px-5 py-4 text-sm text-danger">This order was refunded and the ticket is no longer valid for entry.</p>
+        )}
 
         <div className="mt-6">
           <QrActions

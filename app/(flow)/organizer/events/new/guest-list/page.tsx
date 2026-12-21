@@ -8,7 +8,7 @@ import { Field, Input, Select } from "@/components/ui/form";
 import { FlowPage } from "@/components/shell/flow-layout";
 import { DisplayTitle } from "@/components/ui/primitives";
 import { useToast } from "@/components/ui/toast";
-import { useDraft, WIZARD } from "../_lib/use-draft";
+import { useDraft, WIZARD, wizardNav } from "../_lib/use-draft";
 
 const ENABLED = [
   { value: "enabled", label: "Enabled" },
@@ -29,7 +29,7 @@ const CONSENT = [
 
 export default function GuestListPage() {
   const { draft, patch, ready } = useDraft();
-  const backHref = draft?.attendance === "rsvp" ? (draft.visibility === "password" ? WIZARD.password : WIZARD.visibility) : WIZARD.tickets;
+  const backHref = wizardNav(WIZARD.guestList, draft).back;
   return (
     <FlowPage title="Back" backHref={backHref} width="sm">
       {ready && draft ? <Form draft={draft} patch={patch} /> : <p className="text-dim">Loading…</p>}
@@ -94,7 +94,7 @@ function Form({ draft, patch }: { draft: DraftEvent; patch: (p: Partial<DraftEve
           size="lg"
           onClick={() => {
             persist();
-            router.push(WIZARD.review);
+            router.push(wizardNav(WIZARD.guestList, draft).next);
           }}
         >
           Continue to review

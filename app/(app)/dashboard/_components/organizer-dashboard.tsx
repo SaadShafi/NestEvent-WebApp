@@ -394,12 +394,13 @@ const MARKETING: { key: MarketingKey; title: string; caption: string; icon: Reac
 
 function MarketingHubTab({ events }: { events: EventItem[] }) {
   const toast = useToast();
+  const router = useRouter();
   const [picker, setPicker] = useState<MarketingKey | null>(null);
   const live = events.filter((e) => e.status !== "draft");
 
   const open = (key: MarketingKey) => {
-    if (key === "sms") return toast("SMS blasts are available in the NEST mobile app", "info");
-    if (key === "boost") return toast("Boost an event from the Boost step when creating it, or in the NEST mobile app", "info");
+    if (key === "sms") return router.push("/organizer/marketing/sms");
+    if (key === "boost") return router.push("/organizer/marketing/boost");
     if (!live.length) return toast("Publish an event first to manage its promo codes and links", "info");
     setPicker(key);
   };
@@ -429,13 +430,13 @@ function MarketingHubTab({ events }: { events: EventItem[] }) {
         title={picker === "promo" ? "Promo codes" : "Tracking links"}
       >
         <p className="mb-4 text-sm text-muted">
-          Choose an event. {picker === "promo" ? "Promo codes" : "Tracking links"} are managed from the event&apos;s page.
+          Choose an event to manage its {picker === "promo" ? "promo codes" : "tracking links"}.
         </p>
         <div className="flex max-h-[50vh] flex-col gap-2 overflow-y-auto">
           {live.map((e) => (
             <Link
               key={e.id}
-              href={`/organizer/events/${e.id}`}
+              href={`/organizer/events/${e.id}/${picker === "promo" ? "promo" : "tracking-links"}`}
               className="flex items-center gap-3 rounded-[18px] bg-surface px-3 py-3 transition hover:bg-surface-3"
             >
               <span className="relative h-12 w-12 shrink-0 overflow-hidden rounded-[12px] bg-surface-3">
@@ -461,7 +462,11 @@ export function OrganizerDashboard() {
   const allEvents = useNest((s) => s.events);
   const allOrgs = useNest((s) => s.organizations);
   const setDraft = useNest((s) => s.setDraft);
-  const [tab, setTab] = useState<Tab>("events");
+  // marketing screens link back with ?tab=marketing (the shell only mounts this on the client)
+  const [tab, setTab] = useState<Tab>(() => {
+    const t = typeof window === "undefined" ? null : new URLSearchParams(window.location.search).get("tab");
+    return TABS.find((x) => x.value === t)?.value ?? "events";
+  });
 
   const events = useMemo(() => allEvents.filter(isMyEvent), [allEvents]);
   const orgs = useMemo(() => allOrgs.filter(isMyOrg), [allOrgs]);
