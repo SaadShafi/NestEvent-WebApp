@@ -3,14 +3,16 @@
 import Image from "next/image";
 import { useRouter } from "next/navigation";
 import { useState } from "react";
+import { api, errorMessage } from "@/lib/api";
+import { conversationFromApi } from "@/lib/api/mappers";
 import { useNest } from "@/lib/store";
-import type { EventItem, Post, SocialLinks } from "@/lib/types";
+import type { EventItem, SocialLinks } from "@/lib/types";
 import { cn, copyText } from "@/lib/utils";
 import { FlowPage } from "@/components/shell/flow-layout";
 import { Button } from "@/components/ui/button";
 import { EventCard } from "@/components/ui/event-card";
 import { PillTabs } from "@/components/ui/form";
-import { IconInstagram, IconPin, IconPlay, IconShare, IconSnapchat, IconVerified, IconX, IconYoutube } from "@/components/ui/icons";
+import { IconInstagram, IconPin, IconShare, IconSnapchat, IconVerified, IconX, IconYoutube } from "@/components/ui/icons";
 import { Avatar, EmptyState, Stars } from "@/components/ui/primitives";
 import { useToast } from "@/components/ui/toast";
 
@@ -25,8 +27,11 @@ export interface ProfileData {
   rating?: number;
   bio?: string;
   stats: { posts: number; followers: string; followings: number };
-  gallery: string[];
+  /** Posts tab tiles: images from the organization's events (a tile opens its event). */
+  gallery: { src: string; eventId?: string }[];
   social?: SocialLinks;
+  /** User id that Message starts a conversation with (the organization's owner). */
+  messageUserId?: string;
 }
 
 type Tab = "posts" | "events";
@@ -34,32 +39,61 @@ type Tab = "posts" | "events";
 export function ProfileView({
   profile,
   events,
+  following,
+  onToggleFollow,
   backTitle = "Details",
   backHref = "/search",
 }: {
   profile: ProfileData;
   events: EventItem[];
+  following: boolean;
+  /** Follow / unfollow on the API; resolves to the new state. */
+  onToggleFollow: () => Promise<boolean>;
   backTitle?: string;
   backHref?: string;
 }) {
   const router = useRouter();
   const toast = useToast();
-  const following = useNest((s) => s.following.includes(profile.id));
-  const toggleFollow = useNest((s) => s.toggleFollow);
-  const startConversation = useNest((s) => s.startConversation);
-  const ensurePost = useNest((s) => s.ensurePost);
+  const signedIn = useNest((s) => !!s.user);
+  const meId = useNest((s) => s.user?.id);
   const [tab, setTab] = useState<Tab>("posts");
+  const [followBusy, setFollowBusy] = useState(false);
+  const [messaging, setMessaging] = useState(false);
 
-  // Gallery tiles are this profile's posts: open them in View Post (→ Comments / Report).
-  const openPost = (src: string, i: number) => {
-    const post = galleryPost(profile, src, i);
-    ensurePost(post);
-    router.push(`/social/post/${post.id}`);
+  // Gallery tiles come from the organization's events: open the event.
+  const openTile = (eventId?: string) => {
+    if (eventId) router.push(`/events/${eventId}`);
   };
 
-  const message = () => {
-    const id = startConversation(profile.id, profile.name, profile.avatar);
-    router.push(`/messages?c=${id}`);
+  const follow = async () => {
+    if (!signedIn) return toast(`Sign in to follow ${profile.name}`, "info");
+    if (followBusy) return;
+    setFollowBusy(true);
+    try {
+      const now = await onToggleFollow();
+      toast(now ? `Following ${profile.name}` : `Unfollowed ${profile.name}`, "success");
+    } catch (e) {
+      toast(errorMessage(e), "error");
+    } finally {
+      setFollowBusy(false);
+    }
+  };
+
+  const message = async () => {
+    if (!signedIn) return toast(`Sign in to message ${profile.name}`, "info");
+    if (!profile.messageUserId || messaging) return;
+    setMessaging(true);
+    try {
+      const conv = conversationFromApi(await api.messaging.start(profile.messageUserId));
+      if (!conv.participantId) conv.participantId = profile.messageUserId;
+      if (!conv.avatar) conv.avatar = profile.avatar;
+      if (conv.name === "Nest user") conv.name = profile.name;
+      useNest.setState((s) => ({ conversations: [conv, ...s.conversations.filter((c) => c.id !== conv.id)] }));
+      router.push(`/messages?c=${conv.id}`);
+    } catch (e) {
+      toast(errorMessage(e), "error");
+      setMessaging(false);
+    }
   };
 
   const share = async () => {
@@ -84,7 +118,11 @@ export function ProfileView({
     { key: "youtube", icon: <IconYoutube size={16} />, base: "https://youtube.com/@", bg: "bg-[#e52d27] text-white" },
     { key: "snapchat", icon: <IconSnapchat size={16} />, base: "https://snapchat.com/add/", bg: "bg-[#fffc00] text-black" },
   ];
-  const handle = profile.name.toLowerCase().replace(/[^a-z0-9]+/g, "");
+  const socialHref = (key: keyof SocialLinks, base: string) => {
+    const v = profile.social?.[key];
+    if (!v) return undefined;
+    return /^https?:\/\//.test(v) ? v : `${base}${v.replace(/^@/, "")}`;
+  };
 
   return (
     <FlowPage title={backTitle} backHref={backHref} width="lg">
@@ -116,18 +154,21 @@ export function ProfileView({
             </div>
 
             <div className="flex items-center gap-2 self-center">
-              {socials.map((s) => (
-                <a
-                  key={s.key}
-                  href={profile.social?.[s.key] ?? `${s.base}${handle}`}
-                  target="_blank"
-                  rel="noreferrer"
-                  className={cn("grid h-9 w-9 place-items-center rounded-full text-text transition hover:brightness-125", s.bg)}
-                  aria-label={s.key}
-                >
-                  {s.icon}
-                </a>
-              ))}
+              {socials.map((s) => {
+                const href = socialHref(s.key, s.base);
+                return href ? (
+                  <a
+                    key={s.key}
+                    href={href}
+                    target="_blank"
+                    rel="noreferrer"
+                    className={cn("grid h-9 w-9 place-items-center rounded-full text-text transition hover:brightness-125", s.bg)}
+                    aria-label={s.key}
+                  >
+                    {s.icon}
+                  </a>
+                ) : null;
+              })}
               <button type="button" onClick={share} className="grid h-9 w-9 place-items-center rounded-full bg-surface text-text transition hover:bg-surface-3" aria-label="Share profile">
                 <IconShare size={16} />
               </button>
@@ -143,20 +184,20 @@ export function ProfileView({
             {/* outline Follow button with an orange border (not the white outline variant) */}
             <button
               type="button"
-              onClick={() => {
-                toggleFollow(profile.id);
-                toast(following ? `Unfollowed ${profile.name}` : `Following ${profile.name}`, "success");
-              }}
+              onClick={follow}
+              disabled={followBusy}
               className={cn(
-                "inline-flex h-13 min-w-[110px] items-center justify-center rounded-full border border-accent px-7 text-[15px] font-semibold transition hover:bg-accent/10 sm:ml-3",
+                "inline-flex h-13 min-w-[110px] items-center justify-center rounded-full border border-accent px-7 text-[15px] font-semibold transition hover:bg-accent/10 disabled:opacity-60 sm:ml-3",
                 following ? "text-accent" : "text-text",
               )}
             >
               {following ? "Following" : "Follow"}
             </button>
-            <Button size="md" onClick={message} className="min-w-[110px]">
-              Message
-            </Button>
+            {profile.messageUserId !== meId && (
+              <Button size="md" onClick={message} loading={messaging} disabled={!profile.messageUserId} className="min-w-[110px]">
+                Message
+              </Button>
+            )}
           </div>
 
           <PillTabs<Tab>
@@ -172,18 +213,15 @@ export function ProfileView({
           {tab === "posts" &&
             (profile.gallery.length ? (
               <div className="grid grid-cols-2 gap-3 sm:grid-cols-3">
-                {profile.gallery.map((src, i) => (
+                {profile.gallery.map((g, i) => (
                   <button
-                    key={`${src}-${i}`}
+                    key={`${g.src}-${i}`}
                     type="button"
-                    onClick={() => openPost(src, i)}
+                    onClick={() => openTile(g.eventId)}
                     className="group relative aspect-[3/4] overflow-hidden rounded-[16px] bg-surface-2"
-                    aria-label="Open post"
+                    aria-label="Open event"
                   >
-                    <Image src={src} alt="" fill sizes="300px" className="object-cover transition group-hover:scale-105" />
-                    <span className="absolute bottom-4 left-4 inline-flex items-center gap-2 text-[16px] font-medium text-white drop-shadow">
-                      <IconPlay size={18} /> 5k
-                    </span>
+                    <Image src={g.src} alt="" fill sizes="300px" className="object-cover transition group-hover:scale-105" />
                   </button>
                 ))}
               </div>
@@ -206,25 +244,6 @@ export function ProfileView({
 
     </FlowPage>
   );
-}
-
-/** A feed post for one of a profile's gallery tiles (stable id, so likes/comments stick). */
-function galleryPost(profile: ProfileData, src: string, i: number): Post {
-  return {
-    id: `pv-${profile.id}-${i}`,
-    authorId: profile.id,
-    authorName: profile.name,
-    authorAvatar: profile.avatar,
-    createdAt: new Date(Date.now() - (i + 1) * 86_400_000).toISOString(),
-    title: profile.name,
-    caption: profile.bio ?? profile.name,
-    media: [{ url: src, type: /\.(mp4|webm|mov)$/i.test(src) ? "video" : "image" }],
-    likes: 1200 + i * 137,
-    comments: 0,
-    shares: 40 + i * 7,
-    saves: 25 + i * 5,
-    location: profile.location,
-  };
 }
 
 function StatCell({ value, label }: { value: string; label: string }) {

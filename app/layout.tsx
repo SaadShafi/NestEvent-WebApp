@@ -2,6 +2,7 @@ import type { Metadata } from "next";
 import localFont from "next/font/local";
 import "./globals.css";
 import { ToastProvider } from "@/components/ui/toast";
+import { SessionProvider } from "@/components/shell/session-provider";
 
 // Self-hosted (latin subset from Google Fonts). next/font/google breaks under Turbopack dev
 // when Google returns font URLs with extra query params ("queries have exactly one entry").
@@ -39,7 +40,9 @@ export default function RootLayout({ children }: LayoutProps<"/">) {
       {/* Browser extensions (e.g. ColorZilla's cz-shortcut-listen) add attributes to <body> before
           hydration; this only silences mismatches on body's own attributes, not its children. */}
       <body className="min-h-full flex flex-col bg-bg text-text" suppressHydrationWarning>
-        <ToastProvider>{children}</ToastProvider>
+        <ToastProvider>
+          <SessionProvider>{children}</SessionProvider>
+        </ToastProvider>
       </body>
     </html>
   );

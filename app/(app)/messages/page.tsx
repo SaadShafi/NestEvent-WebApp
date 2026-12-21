@@ -2,15 +2,22 @@
 
 import Image from "next/image";
 import { useRouter, useSearchParams } from "next/navigation";
-import { Suspense, useEffect, useMemo, useRef, useState } from "react";
-import { Avatar, EmptyState, PageTitle } from "@/components/ui/primitives";
+import { Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { Avatar, EmptyState, PageTitle, Spinner } from "@/components/ui/primitives";
 import { IconAttachment, IconCheck, IconDoc, IconDots, IconSearch, IconSend, IconSmile } from "@/components/ui/icons";
 import { useToast } from "@/components/ui/toast";
+import { api, errorMessage, newIdempotencyKey, type Dto } from "@/lib/api";
+import { conversationFromApi, messageFromApi } from "@/lib/api/mappers";
+import { getSocket, onRealtime, realtime } from "@/lib/api/realtime";
 import { useNest } from "@/lib/store";
-import type { Message } from "@/lib/types";
-import { clockTime, cn, uploadFiles } from "@/lib/utils";
+import type { Conversation, Message } from "@/lib/types";
+import { clockTime, cn, timeAgo, uploadFilesTo } from "@/lib/utils";
 
 const EMOJIS = ["😀", "😂", "🔥", "❤️", "🙌", "👏", "🎉", "😍", "🤩", "👀", "💯", "🙏", "😎", "🥳", "✨", "🧡"];
+const CONV_PAGE = 30;
+const MSG_PAGE = 30;
+/** REST fallback when the socket can't connect. */
+const POLL_MS = 8_000;
 
 export default function MessagesPage() {
   return (
@@ -20,13 +27,41 @@ export default function MessagesPage() {
   );
 }
 
+const attachmentPreview = (n: number, a?: Dto.AttachmentDto) =>
+  !a ? "" : a.kind === "image" ? (n > 1 ? `${n} photos` : "Sent a photo") : a.kind === "video" ? (n > 1 ? `${n} videos` : "Sent a video") : `Sent ${a.name ?? "a file"}`;
+
+/** Conversation row: the participant's title is the subtitle; the last message is the snippet line. */
+function convFromApi(c: Dto.ConversationDto): Conversation & { preview: string } {
+  const conv = conversationFromApi(c);
+  return { ...conv, subtitle: c.participant?.title ?? "", preview: c.lastMessage?.text || c.lastMessage?.preview || "" };
+}
+
+const sortConvs = <T extends Conversation>(list: T[]) =>
+  [...list].sort((a, b) => (Date.parse(b.lastAt) || 0) - (Date.parse(a.lastAt) || 0));
+
+const fmtLast = (v: string) => (v && !Number.isNaN(Date.parse(v)) ? timeAgo(v) : v);
+
+const kindOf = (mime: string): Dto.AttachmentDto["kind"] =>
+  mime.startsWith("image/") ? "image" : mime.startsWith("video/") ? "video" : "file";
+
+/** Merge API messages into the store copy of one conversation (dedupe by id, replace optimistic copies). */
+function mergeMessages(conversationId: string, incoming: Message[], clientIds: (string | undefined)[] = []) {
+  useNest.setState((s) => {
+    const tmpIds = new Set(clientIds.filter(Boolean).map((c) => `tmp-${c}`));
+    const ids = new Set(incoming.map((m) => m.id));
+    const others = s.messages.filter((m) => m.conversationId !== conversationId);
+    const mine = s.messages.filter((m) => m.conversationId === conversationId && !ids.has(m.id) && !tmpIds.has(m.id));
+    const merged = [...mine, ...incoming].sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+    return { messages: [...others, ...merged] };
+  });
+}
+
 function Messages() {
   const params = useSearchParams();
   const router = useRouter();
+  const meId = useNest((s) => s.user?.id);
   const conversations = useNest((s) => s.conversations);
   const messages = useNest((s) => s.messages);
-  const sendMessage = useNest((s) => s.sendMessage);
-  const markRead = useNest((s) => s.markConversationRead);
   const toast = useToast();
 
   const [query, setQuery] = useState("");
@@ -38,32 +73,242 @@ function Messages() {
   const scrollRef = useRef<HTMLDivElement>(null);
   const menuRef = useRef<HTMLDivElement>(null);
 
+  // Conversation list (GET /conversations, cursor) + last-message previews.
+  const [listLoaded, setListLoaded] = useState(false);
+  const [previews, setPreviews] = useState<Record<string, string>>({});
+  const convCursor = useRef<{ cursor: string | null; busy: boolean }>({ cursor: null, busy: false });
+  // Thread paging (GET /conversations/:id/messages, newest first) per conversation.
+  const [threadLoaded, setThreadLoaded] = useState<Record<string, boolean>>({});
+  const older = useRef<Record<string, { cursor: string | null; busy: boolean }>>({});
+  const [loadingOlder, setLoadingOlder] = useState(false);
+  const anchor = useRef<{ height: number; top: number } | null>(null);
+  const [typing, setTyping] = useState<Record<string, boolean>>({});
+  const typingTimers = useRef<Record<string, ReturnType<typeof setTimeout>>>({});
+  const lastTypingEmit = useRef(0);
+  const stopTypingTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+
   const activeId = params.get("c") ?? conversations[0]?.id ?? null;
   const active = conversations.find((c) => c.id === activeId) ?? conversations[0] ?? null;
+  const activeRef = useRef<string | null>(null);
+  useEffect(() => {
+    activeRef.current = active?.id ?? null;
+  }, [active?.id]);
+
+  const applyConversations = useCallback((list: Dto.ConversationDto[], append: boolean) => {
+    const mapped = list.map(convFromApi);
+    setPreviews((p) => ({ ...p, ...Object.fromEntries(mapped.map((c) => [c.id, c.preview])) }));
+    useNest.setState((s) => {
+      const fresh = mapped.map((c) => {
+        const { preview, ...conv } = c;
+        void preview;
+        return conv;
+      });
+      const ids = new Set(fresh.map((c) => c.id));
+      // keep rows the API list doesn't (yet) include, e.g. a conversation just started from a profile
+      const keep = append ? s.conversations.filter((c) => !ids.has(c.id)) : s.conversations.filter((c) => !ids.has(c.id) && c.id === activeRef.current);
+      return { conversations: append ? [...keep, ...fresh] : sortConvs([...fresh, ...keep]) };
+    });
+  }, []);
+
+  const refreshConversations = useCallback(
+    () =>
+      api.messaging
+        .conversations({ limit: CONV_PAGE })
+        .then((res) => {
+          applyConversations(res.data, false);
+          convCursor.current = { cursor: res.pagination?.nextCursor ?? null, busy: false };
+          setListLoaded(true);
+        })
+        .catch((e) => {
+          setListLoaded(true);
+          toast(errorMessage(e), "error");
+        }),
+    [applyConversations, toast],
+  );
+
+  useEffect(() => {
+    if (!meId) return;
+    void refreshConversations();
+  }, [meId, refreshConversations]);
+
+  const loadMoreConversations = async () => {
+    const { cursor, busy } = convCursor.current;
+    if (!cursor || busy) return;
+    convCursor.current = { cursor, busy: true };
+    try {
+      const res = await api.messaging.conversations({ cursor, limit: CONV_PAGE });
+      applyConversations(res.data, true);
+      convCursor.current = { cursor: res.pagination?.nextCursor ?? null, busy: false };
+    } catch (e) {
+      convCursor.current = { cursor, busy: false };
+      toast(errorMessage(e), "error");
+    }
+  };
+
+  const markRead = useCallback((id: string) => {
+    useNest.setState((s) => ({ conversations: s.conversations.map((c) => (c.id === id ? { ...c, unread: 0 } : c)) }));
+    realtime.markRead(id);
+    api.messaging.read(id).catch(() => {});
+  }, []);
+
+  /** Newest page of a thread, merged into the store (also the polling fallback). */
+  const fetchLatest = useCallback(
+    (id: string) =>
+      api.messaging.messages(id, { limit: MSG_PAGE }).then((res) => {
+        const list = res.data.map((m) => messageFromApi(m, meId));
+        mergeMessages(id, list, res.data.map((m) => m.clientId));
+        if (!older.current[id]) older.current[id] = { cursor: res.pagination?.nextCursor ?? null, busy: false };
+        setThreadLoaded((t) => (t[id] ? t : { ...t, [id]: true }));
+        return res;
+      }),
+    [meId],
+  );
+
+  // Open a conversation: load its messages, join its socket room, mark it read.
+  const activeConvId = active?.id;
+  useEffect(() => {
+    if (!activeConvId || !meId) return;
+    delete older.current[activeConvId];
+    fetchLatest(activeConvId)
+      .then(() => markRead(activeConvId))
+      .catch((e) => {
+        setThreadLoaded((t) => ({ ...t, [activeConvId]: true }));
+        toast(errorMessage(e), "error");
+      });
+    realtime.joinConversation(activeConvId);
+    return () => {
+      realtime.leaveConversation(activeConvId);
+    };
+  }, [activeConvId, meId, fetchLatest, markRead, toast]);
+
+  // Live updates over the socket.
+  useEffect(() => {
+    if (!meId) return;
+    let refreshTimer: ReturnType<typeof setTimeout> | null = null;
+    const scheduleRefresh = () => {
+      if (refreshTimer) clearTimeout(refreshTimer);
+      refreshTimer = setTimeout(() => void refreshConversations(), 500);
+    };
+    const offs = [
+      onRealtime("message:new", (m) => {
+        const msg = messageFromApi(m, meId);
+        mergeMessages(m.conversationId, [msg], [m.clientId]);
+        const preview = m.text || attachmentPreview(m.attachments?.length ?? 0, m.attachments?.[0] ?? m.attachment);
+        setPreviews((p) => ({ ...p, [m.conversationId]: preview }));
+        const isActive = activeRef.current === m.conversationId;
+        const known = useNest.getState().conversations.some((c) => c.id === m.conversationId);
+        if (!known) scheduleRefresh();
+        useNest.setState((s) => ({
+          conversations: sortConvs(
+            s.conversations.map((c) =>
+              c.id === m.conversationId
+                ? { ...c, lastAt: m.createdAt, unread: msg.senderId !== "me" && !isActive ? c.unread + 1 : c.unread }
+                : c,
+            ),
+          ),
+        }));
+        if (isActive && msg.senderId !== "me") markRead(m.conversationId);
+        if (msg.senderId !== "me") setTyping((t) => ({ ...t, [m.conversationId]: false }));
+      }),
+      onRealtime("conversation:updated", () => scheduleRefresh()),
+      onRealtime("message:read", (p) => {
+        const reader = (p.userId ?? p.readerId ?? p.readBy) as string | undefined;
+        if (reader && reader === meId) return;
+        useNest.setState((s) => ({
+          messages: s.messages.map((x) => (x.conversationId === p.conversationId && x.senderId === "me" && !x.read ? { ...x, read: true } : x)),
+        }));
+      }),
+      onRealtime("typing", (p) => {
+        if (!p?.conversationId || p.userId === meId) return;
+        const on = p.typing !== false;
+        setTyping((t) => ({ ...t, [p.conversationId]: on }));
+        clearTimeout(typingTimers.current[p.conversationId]);
+        if (on) typingTimers.current[p.conversationId] = setTimeout(() => setTyping((t) => ({ ...t, [p.conversationId]: false })), 5000);
+      }),
+      onRealtime("presence:update", (p) => {
+        useNest.setState((s) => ({
+          conversations: s.conversations.map((c) => (c.participantId === p.userId ? { ...c, online: p.online } : c)),
+        }));
+      }),
+    ];
+    const timers = typingTimers.current;
+    return () => {
+      offs.forEach((off) => off());
+      if (refreshTimer) clearTimeout(refreshTimer);
+      Object.values(timers).forEach(clearTimeout);
+    };
+  }, [meId, refreshConversations, markRead]);
+
+  // REST polling while the socket is down.
+  useEffect(() => {
+    if (!meId) return;
+    let tick = 0;
+    const iv = setInterval(() => {
+      if (getSocket()?.connected) return;
+      tick++;
+      const id = activeRef.current;
+      if (id) {
+        fetchLatest(id)
+          .then((res) => {
+            if (res.data.some((m) => m.senderId !== meId && !m.readAt)) markRead(id);
+          })
+          .catch(() => {});
+      }
+      if (tick % 2 === 0) void refreshConversations();
+    }, POLL_MS);
+    return () => clearInterval(iv);
+  }, [meId, fetchLatest, markRead, refreshConversations]);
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
     if (!q) return conversations;
-    return conversations.filter((c) => c.name.toLowerCase().includes(q) || c.subtitle.toLowerCase().includes(q));
-  }, [conversations, query]);
+    return conversations.filter((c) => c.name.toLowerCase().includes(q) || c.subtitle.toLowerCase().includes(q) || (previews[c.id] ?? "").toLowerCase().includes(q));
+  }, [conversations, query, previews]);
 
   const thread = useMemo(() => (active ? messages.filter((m) => m.conversationId === active.id) : []), [messages, active]);
 
   const lastSnippet = (id: string) => {
     const last = [...messages].reverse().find((m) => m.conversationId === id);
-    if (!last) return "";
+    if (!last) return previews[id] ?? "";
     if (last.attachment && !last.text) return last.attachment.type.startsWith("image") ? "Sent a photo" : `Sent ${last.attachment.name}`;
     return last.text;
   };
 
-  useEffect(() => {
-    if (active && active.unread > 0) markRead(active.id);
-  }, [active, markRead]);
-
+  // Keep the view pinned to the newest message; keep the position when older messages are prepended.
+  const lastMsgId = thread[thread.length - 1]?.id;
+  useLayoutEffect(() => {
+    const el = scrollRef.current;
+    if (!el) return;
+    if (anchor.current) {
+      el.scrollTop = anchor.current.top + (el.scrollHeight - anchor.current.height);
+      anchor.current = null;
+    }
+  }, [thread.length]);
   useEffect(() => {
     const el = scrollRef.current;
     if (el) el.scrollTop = el.scrollHeight;
-  }, [thread.length, active?.id]);
+  }, [lastMsgId, active?.id]);
+
+  const loadOlder = async () => {
+    const id = active?.id;
+    const o = id ? older.current[id] : undefined;
+    const el = scrollRef.current;
+    if (!id || !o || !o.cursor || o.busy || !el) return;
+    const cursor = o.cursor;
+    older.current[id] = { cursor, busy: true };
+    setLoadingOlder(true);
+    try {
+      const res = await api.messaging.messages(id, { cursor, limit: MSG_PAGE });
+      anchor.current = { height: el.scrollHeight, top: el.scrollTop };
+      mergeMessages(id, res.data.map((m) => messageFromApi(m, meId)));
+      older.current[id] = { cursor: res.pagination?.nextCursor ?? null, busy: false };
+    } catch (e) {
+      older.current[id] = { cursor, busy: false };
+      toast(errorMessage(e), "error");
+    } finally {
+      setLoadingOlder(false);
+    }
+  };
 
   useEffect(() => {
     if (!menu) return;
@@ -76,27 +321,83 @@ function Messages() {
 
   const open = (id: string) => router.replace(`/messages?c=${id}`);
 
+  const onType = (v: string) => {
+    setText(v);
+    if (!active) return;
+    const now = Date.now();
+    if (v && now - lastTypingEmit.current > 2000) {
+      lastTypingEmit.current = now;
+      realtime.typing(active.id, true);
+    }
+    if (stopTypingTimer.current) clearTimeout(stopTypingTimer.current);
+    const id = active.id;
+    stopTypingTimer.current = setTimeout(() => {
+      lastTypingEmit.current = 0;
+      realtime.typing(id, false);
+    }, 3000);
+  };
+
+  /** POST /conversations/:id/messages with an optimistic copy (clientId) that the response / socket replaces. */
+  const deliver = async (conversationId: string, body: { text?: string; attachments?: Dto.AttachmentDto[] }) => {
+    const clientId = newIdempotencyKey();
+    const a = body.attachments?.[0];
+    const tmp: Message = {
+      id: `tmp-${clientId}`,
+      conversationId,
+      senderId: "me",
+      text: body.text ?? "",
+      attachment: a ? { url: a.url, name: a.name ?? a.kind, type: a.mimeType ?? a.kind } : undefined,
+      createdAt: new Date().toISOString(),
+      read: false,
+    };
+    useNest.setState((s) => ({ messages: [...s.messages, tmp] }));
+    const preview = body.text || attachmentPreview(body.attachments?.length ?? 0, a);
+    setPreviews((p) => ({ ...p, [conversationId]: preview }));
+    useNest.setState((s) => ({
+      conversations: sortConvs(s.conversations.map((c) => (c.id === conversationId ? { ...c, lastAt: tmp.createdAt } : c))),
+    }));
+    try {
+      const m = await api.messaging.send(conversationId, { ...body, clientId });
+      mergeMessages(conversationId, [messageFromApi(m, meId)], [clientId]);
+    } catch (e) {
+      useNest.setState((s) => ({ messages: s.messages.filter((x) => x.id !== tmp.id) }));
+      toast(errorMessage(e), "error");
+      throw e;
+    }
+  };
+
   const send = () => {
     const t = text.trim();
     if (!t || !active) return;
-    sendMessage(active.id, t);
     setText("");
     setEmoji(false);
+    if (stopTypingTimer.current) clearTimeout(stopTypingTimer.current);
+    lastTypingEmit.current = 0;
+    realtime.typing(active.id, false);
+    deliver(active.id, { text: t }).catch(() => setText((cur) => cur || t));
   };
 
   const attach = async (list: FileList | null) => {
     if (!list?.length || !active) return;
+    const conversationId = active.id;
     setUploading(true);
     try {
-      const [file] = await uploadFiles(list);
-      if (file) sendMessage(active.id, "", file);
+      const [file] = await uploadFilesTo([list[0]], "chat_attachment");
+      if (file) {
+        await deliver(conversationId, {
+          attachments: [{ kind: kindOf(file.type), url: file.url, name: file.name, size: file.size, mimeType: file.type }],
+        }).catch(() => {});
+      }
     } catch (e) {
-      toast(e instanceof Error ? e.message : "Upload failed", "error");
+      toast(errorMessage(e, "Upload failed"), "error");
     } finally {
       setUploading(false);
       if (fileRef.current) fileRef.current.value = "";
     }
   };
+
+  const isTyping = !!(active && typing[active.id]);
+  const threadLoading = !!active && !threadLoaded[active.id] && thread.length === 0;
 
   return (
     <div className="-mx-4 -mb-16 -mt-8 flex h-[calc(100vh-var(--topbar-h))] overflow-hidden md:-mx-6 md:-mb-20 lg:-mx-8">
@@ -114,8 +415,21 @@ function Messages() {
             />
           </div>
         </div>
-        <div className="mt-4 flex-1 overflow-y-auto border-t border-border">
-          {filtered.length === 0 && <p className="p-4 text-sm text-dim">No conversations found.</p>}
+        <div
+          className="mt-4 flex-1 overflow-y-auto border-t border-border"
+          onScroll={(e) => {
+            const el = e.currentTarget;
+            if (el.scrollHeight - el.scrollTop - el.clientHeight < 120) void loadMoreConversations();
+          }}
+        >
+          {!listLoaded && filtered.length === 0 && (
+            <div className="grid place-items-center p-6">
+              <Spinner />
+            </div>
+          )}
+          {listLoaded && filtered.length === 0 && (
+            <p className="p-4 text-sm text-dim">{query.trim() ? "No conversations found." : "No conversations yet. Message someone from their profile."}</p>
+          )}
           {filtered.map((c) => {
             const isActive = c.id === active?.id;
             return (
@@ -132,7 +446,7 @@ function Messages() {
                 <span className="min-w-0 flex-1">
                   <span className="flex items-center justify-between gap-2">
                     <span className="truncate text-[15px] font-semibold text-text">{c.name}</span>
-                    <span className="shrink-0 text-[10px] text-dim">{c.lastAt}</span>
+                    <span className="shrink-0 text-[10px] text-dim">{fmtLast(c.lastAt)}</span>
                   </span>
                   <span className="block truncate text-xs text-muted">{c.subtitle}</span>
                   <span className="mt-1 flex items-center justify-between gap-2">
@@ -166,7 +480,11 @@ function Messages() {
               </span>
               <div className="min-w-0 flex-1 leading-tight">
                 <p className="truncate text-[15px] font-semibold text-text">{active.name}</p>
-                <p className={cn("text-[11px]", active.online ? "text-success" : "text-dim")}>● {active.online ? "Online" : "Offline"}</p>
+                {isTyping ? (
+                  <p className="text-[11px] text-accent">typing…</p>
+                ) : (
+                  <p className={cn("text-[11px]", active.online ? "text-success" : "text-dim")}>● {active.online ? "Online" : "Offline"}</p>
+                )}
               </div>
               <div ref={menuRef} className="relative">
                 <button type="button" onClick={() => setMenu((m) => !m)} className="grid h-9 w-9 place-items-center rounded-full text-accent hover:bg-surface" aria-label="More">
@@ -200,14 +518,30 @@ function Messages() {
               </div>
             </header>
 
-            <div ref={scrollRef} className="flex-1 overflow-y-auto px-5 py-4">
+            <div
+              ref={scrollRef}
+              className="flex-1 overflow-y-auto px-5 py-4"
+              onScroll={(e) => {
+                if (e.currentTarget.scrollTop < 80) void loadOlder();
+              }}
+            >
+              {loadingOlder && (
+                <div className="mb-3 grid place-items-center">
+                  <Spinner className="h-4 w-4" />
+                </div>
+              )}
               <div className="mb-4 flex items-center gap-4">
                 <span className="h-px flex-1 bg-border" />
                 <span className="text-[11px] text-muted">Today</span>
                 <span className="h-px flex-1 bg-border" />
               </div>
               <div className="flex flex-col gap-5">
-                {thread.length === 0 && <p className="text-center text-sm text-dim">Say hello to {active.name} 👋</p>}
+                {threadLoading && (
+                  <div className="grid place-items-center">
+                    <Spinner />
+                  </div>
+                )}
+                {!threadLoading && thread.length === 0 && <p className="text-center text-sm text-dim">Say hello to {active.name} 👋</p>}
                 {thread.map((m) => (
                   <Bubble key={m.id} m={m} avatar={active.avatar} />
                 ))}
@@ -226,10 +560,10 @@ function Messages() {
                   >
                     <IconAttachment size={20} />
                   </button>
-                  <input ref={fileRef} type="file" className="hidden" onChange={(e) => attach(e.target.files)} />
+                  <input ref={fileRef} type="file" accept="image/*,video/*,application/pdf" className="hidden" onChange={(e) => attach(e.target.files)} />
                   <input
                     value={text}
-                    onChange={(e) => setText(e.target.value)}
+                    onChange={(e) => onType(e.target.value.slice(0, 2000))}
                     onKeyDown={(e) => e.key === "Enter" && send()}
                     placeholder={uploading ? "Uploading…" : "Type a message…"}
                     className="h-full flex-1 bg-transparent text-sm text-text placeholder:text-dim"

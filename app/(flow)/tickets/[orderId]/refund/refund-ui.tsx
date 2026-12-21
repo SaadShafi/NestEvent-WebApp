@@ -2,8 +2,9 @@
 
 import Image from "next/image";
 import type { ReactNode } from "react";
+import type { OrderDto, RefundReason } from "@/lib/api/types";
 import { formatEventDate, money } from "@/lib/data";
-import type { EventItem, GuestRefund, Order } from "@/lib/types";
+import type { EventItem, GuestRefundStatus, Order } from "@/lib/types";
 import { cn } from "@/lib/utils";
 import { IconCalendar, IconCheck, IconClose, IconPin, IconWarn } from "@/components/ui/icons";
 
@@ -14,6 +15,67 @@ export const REFUND_REASONS = [
   "Purchased by mistake",
   "Other (please specify)",
 ];
+
+/** UI reason → API enum. Reasons without an exact match go as `other` with the reason in the note. */
+export const REFUND_REASON_API: Record<string, RefundReason> = {
+  [REFUND_REASONS[0]]: "cannot_attend",
+  [REFUND_REASONS[1]]: "scheduling_conflict",
+  [REFUND_REASONS[2]]: "other",
+  [REFUND_REASONS[3]]: "other",
+  [REFUND_REASONS[4]]: "other",
+};
+
+const REASON_LABEL: Record<RefundReason, string> = {
+  cannot_attend: REFUND_REASONS[0],
+  scheduling_conflict: REFUND_REASONS[1],
+  found_better_option: "Found a better option",
+  personal_emergency: "Personal emergency",
+  other: "Other",
+};
+
+/** Note sent with the request: preset reasons that map to `other` keep their wording in front of the details. */
+export function refundNote(reason: string, details: string) {
+  const d = details.trim();
+  if (REFUND_REASON_API[reason] !== "other" || reason === REFUND_REASONS[REFUND_REASONS.length - 1]) return d || undefined;
+  return d ? `${reason}: ${d}` : reason;
+}
+
+/** The refund as the screens show it, from the order's status and `order.refund`. */
+export interface RefundView {
+  status: GuestRefundStatus;
+  reason: string;
+  details?: string;
+  refundedAmount?: number;
+}
+
+export function refundFromOrder(o: OrderDto): RefundView | null {
+  const status: GuestRefundStatus | null =
+    o.status === "refund_requested"
+      ? "pending"
+      : o.status === "refunded" || o.status === "partially_refunded"
+        ? "refunded"
+        : o.status === "refund_declined"
+          ? "declined"
+          : null;
+  if (!status) return null;
+  const apiReason = o.refund?.reason as RefundReason | undefined;
+  let reason = apiReason ? (REASON_LABEL[apiReason] ?? apiReason) : "—";
+  let details = o.refund?.note?.trim() || undefined;
+  // "Event was cancelled: …" style notes carry the preset reason the guest picked
+  const preset = details && apiReason === "other" ? REFUND_REASONS.slice(0, -1).find((r) => details === r || details!.startsWith(`${r}: `)) : undefined;
+  if (preset) {
+    reason = preset;
+    details = details!.slice(preset.length + 2).trim() || undefined;
+  }
+  return { status, reason, details, refundedAmount: o.refundedAmount ? o.refundedAmount / 100 : undefined };
+}
+
+/** "VIP × 2, General × 1" — issued tickets are one row each, so count them per type. */
+export function ticketSummary(order: Order) {
+  const by = new Map<string, number>();
+  for (const t of order.tickets) by.set(t.ticketTypeName, (by.get(t.ticketTypeName) ?? 0) + t.qty);
+  return [...by.entries()].map(([name, n]) => `${name} × ${n}`).join(", ");
+}
 
 /** Small horizontal event summary used at the top of the refund screens. */
 export function RefundEventCard({ event, order }: { event: EventItem; order: Order }) {
@@ -64,13 +126,13 @@ export function RadioRow({ checked, onClick, children }: { checked: boolean; onC
   );
 }
 
-const STATUS_COPY: Record<GuestRefund["status"], { label: string; cls: string; icon: ReactNode }> = {
+const STATUS_COPY: Record<GuestRefundStatus, { label: string; cls: string; icon: ReactNode }> = {
   pending: { label: "Under Review", cls: "bg-accent/15 text-accent", icon: <IconWarn size={14} /> },
   refunded: { label: "Approved", cls: "bg-[#1f3d25] text-[#7be495]", icon: <IconCheck size={14} /> },
   declined: { label: "Declined", cls: "bg-[#2a1616] text-danger", icon: <IconClose size={14} /> },
 };
 
-export function RefundStatusBadge({ status }: { status: GuestRefund["status"] }) {
+export function RefundStatusBadge({ status }: { status: GuestRefundStatus }) {
   const s = STATUS_COPY[status];
   return (
     <span className={cn("inline-flex h-8 items-center gap-1.5 rounded-full px-3.5 text-[13px] font-medium", s.cls)}>
@@ -90,12 +152,15 @@ export function DetailRow({ k, v }: { k: string; v: ReactNode }) {
 }
 
 /** Order ID / Ticket / Amount / Status card shown on Sent + Status. */
-export function RequestDetails({ order, refund, number }: { order: Order; refund: GuestRefund; number: string }) {
+export function RequestDetails({ order, refund, number }: { order: Order; refund: RefundView; number: string }) {
   return (
     <div className="flex flex-col divide-y divide-border rounded-[24px] bg-surface-2 px-6 py-2">
       <DetailRow k="Order ID" v={number} />
-      <DetailRow k="Ticket" v={order.tickets.map((t) => `${t.ticketTypeName} × ${t.qty}`).join(", ")} />
+      <DetailRow k="Ticket" v={ticketSummary(order)} />
       <DetailRow k="Amount" v={<span className="font-semibold">{money(order.total)}</span>} />
+      {refund.status === "refunded" && refund.refundedAmount != null && (
+        <DetailRow k="Refunded" v={<span className="font-semibold">{money(refund.refundedAmount)}</span>} />
+      )}
       <DetailRow k="Reason" v={refund.reason} />
       {refund.details && <DetailRow k="Additional Details" v={refund.details} />}
       <div className="flex items-center justify-between gap-6 py-3 text-[15px]">

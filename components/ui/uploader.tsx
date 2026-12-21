@@ -2,7 +2,8 @@
 
 import Image from "next/image";
 import { useCallback, useRef, useState, type ReactNode } from "react";
-import { cn, uploadFiles } from "@/lib/utils";
+import type { MediaPurpose } from "@/lib/api/types";
+import { cn, uploadFiles, uploadFilesTo } from "@/lib/utils";
 import { useToast } from "./toast";
 import { IconClose, IconPlus, IconWarn } from "./icons";
 import { Spinner } from "./primitives";
@@ -26,9 +27,12 @@ export function UploadZone({
   buttonLabel = "Upload",
   className,
   variant = "box",
+  purpose,
   children,
 }: {
   onUploaded: (files: UploadedFile[]) => void;
+  /** Upload to the Nest API with this media purpose (presign → PUT → confirm). Omit to use the local /api/upload route. */
+  purpose?: MediaPurpose;
   accept?: string;
   multiple?: boolean;
   title?: string;
@@ -49,7 +53,7 @@ export function UploadZone({
       if (!files.length) return;
       setBusy(true);
       try {
-        const uploaded = await uploadFiles(files);
+        const uploaded = purpose ? await uploadFilesTo(files, purpose) : await uploadFiles(files);
         onUploaded(uploaded);
         toast(`${uploaded.length} file${uploaded.length > 1 ? "s" : ""} uploaded`, "success");
       } catch (e) {
@@ -59,7 +63,7 @@ export function UploadZone({
         if (inputRef.current) inputRef.current.value = "";
       }
     },
-    [onUploaded, toast],
+    [onUploaded, toast, purpose],
   );
 
   return (

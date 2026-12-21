@@ -10,9 +10,10 @@ import { LocationInput } from "@/components/ui/location-input";
 import { DisplayTitle, Spinner } from "@/components/ui/primitives";
 import { useToast } from "@/components/ui/toast";
 import { MediaThumb, PhotoGuidelineTile } from "@/components/ui/uploader";
+import { errorMessage, type Dto } from "@/lib/api";
 import { useNest } from "@/lib/store";
 import type { LocationValue, SocialLinks } from "@/lib/types";
-import { uploadFiles } from "@/lib/utils";
+import { displayNameError, displayNameSaveError, loadMe, saveProfile, uploadAvatar } from "../_lib/profile";
 
 type SocialKey = keyof SocialLinks;
 
@@ -27,8 +28,9 @@ export default function ProfileSetupPage() {
   const router = useRouter();
   const toast = useToast();
   const user = useNest((s) => s.user);
-  const updateUser = useNest((s) => s.updateUser);
   const setOnboarded = useNest((s) => s.setOnboarded);
+  const [me, setMeDto] = useState<Dto.MeDto | null>(null);
+  const [saving, setSaving] = useState(false);
 
   const [avatar, setAvatar] = useState<string>("");
   const [avatarType, setAvatarType] = useState<string>("");
@@ -46,43 +48,54 @@ export default function ProfileSetupPage() {
   const [zipcode, setZipcode] = useState("");
   const [errors, setErrors] = useState<{ name?: string }>({});
 
-  // prefill from the account created at sign-up
+  // Prefill once per account from the store user, then the API profile (display name lives there only).
+  const userId = user?.id;
   useEffect(() => {
-    if (!user) return;
-    // Prefill the form from the persisted user once hydrated.
+    const u = useNest.getState().user;
+    if (!userId || !u) return;
     // eslint-disable-next-line react-hooks/set-state-in-effect
-    setDisplayName((v) => v || `${user.firstName} ${user.lastName}`.trim());
-    setBio((v) => v || user.bio || "");
-    if (user.avatar) setAvatar((v) => v || user.avatar!);
-    if (user.social) {
-      setSocial(user.social);
+    setBio((v) => v || u.bio || "");
+    if (u.avatar) setAvatar((v) => v || u.avatar!);
+    if (u.social) {
+      setSocial(u.social);
       setEnabled({
-        instagram: !!user.social.instagram,
-        x: !!user.social.x,
-        youtube: !!user.social.youtube,
-        snapchat: !!user.social.snapchat,
+        instagram: !!u.social.instagram,
+        x: !!u.social.x,
+        youtube: !!u.social.youtube,
+        snapchat: !!u.social.snapchat,
       });
     }
-    if (user.location) {
-      setLocation(user.location);
-      setCountry(user.location.country ?? "");
-      setCity(user.location.city ?? "");
-      setZipcode(user.location.zipcode ?? "");
+    if (u.location) {
+      setLocation(u.location);
+      setCountry(u.location.country ?? "");
+      setCity(u.location.city ?? "");
+      setZipcode(u.location.zipcode ?? "");
     }
-  }, [user]);
+    let cancelled = false;
+    loadMe()
+      .then((m) => {
+        if (cancelled) return;
+        setMeDto(m);
+        setDisplayName((v) => v || m.displayName || `${m.firstName} ${m.lastName}`.trim());
+      })
+      .catch(() => {
+        if (!cancelled) setDisplayName((v) => v || `${u.firstName} ${u.lastName}`.trim());
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [userId]);
 
   const pickFile = async (files: FileList | null) => {
     if (!files?.length) return;
     setUploading(true);
     try {
-      const [f] = await uploadFiles([files[0]]);
-      if (f) {
-        setAvatar(f.url);
-        setAvatarType(f.type);
-        toast("Photo uploaded", "success");
-      }
+      const f = await uploadAvatar(files[0]);
+      setAvatar(f.url);
+      setAvatarType(f.type);
+      toast("Photo uploaded", "success");
     } catch (e) {
-      toast(e instanceof Error ? e.message : "Upload failed", "error");
+      toast(errorMessage(e, "Upload failed"), "error");
     } finally {
       setUploading(false);
       if (fileRef.current) fileRef.current.value = "";
@@ -98,37 +111,37 @@ export default function ProfileSetupPage() {
     }
   };
 
-  const submit = (e: FormEvent) => {
+  const submit = async (e: FormEvent) => {
     e.preventDefault();
     if (!displayName.trim()) {
       setErrors({ name: "Display name is required" });
       return;
     }
+    setSaving(true);
+    const nameErr = await displayNameError(displayName, me?.displayName);
+    if (nameErr) {
+      setErrors({ name: nameErr });
+      setSaving(false);
+      return;
+    }
     setErrors({});
-    const [firstName, ...rest] = displayName.trim().split(/\s+/);
     const links: SocialLinks = {};
     SOCIALS.forEach(({ key }) => {
       const v = social[key]?.trim();
       if (enabled[key] && v) links[key] = v;
     });
-    updateUser({
-      firstName,
-      lastName: rest.join(" ") || (user?.lastName ?? ""),
-      bio: bio.trim(),
-      avatar: avatar || user?.avatar,
-      social: links,
-      location: {
-        address: location?.address ?? [city, country].filter(Boolean).join(", "),
-        lat: location?.lat,
-        lng: location?.lng,
-        country: country.trim() || undefined,
-        city: city.trim() || undefined,
-        zipcode: zipcode.trim() || undefined,
-      },
-    });
-    setOnboarded(true);
-    toast("You're all set!", "success");
-    router.push("/dashboard");
+    try {
+      await saveProfile(me, { displayName, bio, avatar, socials: links, location, city, country, zipcode });
+      setOnboarded(true);
+      toast("You're all set!", "success");
+      router.push("/dashboard");
+    } catch (err) {
+      const nameError = displayNameSaveError(err);
+      if (nameError) setErrors({ name: nameError });
+      else toast(errorMessage(err), "error");
+    } finally {
+      setSaving(false);
+    }
   };
 
   return (
@@ -211,7 +224,7 @@ export default function ProfileSetupPage() {
           <Input placeholder="Enter" value={zipcode} onChange={(e) => setZipcode(e.target.value)} inputMode="numeric" autoComplete="postal-code" />
         </Field>
 
-        <Button type="submit" variant="white" block className="mt-4">
+        <Button type="submit" variant="white" block loading={saving} disabled={uploading} className="mt-4">
           Save &amp; Continue
         </Button>
       </form>

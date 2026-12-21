@@ -2,7 +2,7 @@
 
 import Image from "next/image";
 import { useState, type ReactNode } from "react";
-import { AVATARS, formatTime12 } from "@/lib/data";
+import { formatTime12 } from "@/lib/data";
 import type { LocationValue, TicketType } from "@/lib/types";
 import { cn } from "@/lib/utils";
 import { LocationInput } from "@/components/ui/location-input";
@@ -30,6 +30,8 @@ export interface OverviewEvent {
   location?: LocationValue;
   ticketTypes?: TicketType[];
   guests?: number;
+  /** Attendee avatars (when the API returns them); none → the count only. */
+  attendeeAvatars?: string[];
 }
 
 const isLocal = (src: string) => src.startsWith("/uploads") || src.startsWith("blob:");
@@ -214,7 +216,7 @@ export function EventOverview({
           <Avatar src={event.organizerLogo} size={52} alt={event.organizerName ?? ""} />
           <div className="flex flex-col">
             <span className="text-[20px] font-semibold text-text">{event.organizerName ?? "Organizer"}</span>
-            <Rating value={event.organizerRating ?? 4.6} count={event.organizerRatingCount ?? "3k+"} />
+            <Rating value={event.organizerRating ?? 0} count={event.organizerRatingCount ?? "0"} />
           </div>
         </div>
 
@@ -252,8 +254,8 @@ export function EventOverview({
         <div className="flex flex-col gap-4">
           <h3 className="text-[19px] font-semibold text-text">Attendees</h3>
           <div className="flex items-center gap-4">
-            <AvatarGroup srcs={AVATARS} size={36} />
-            <span className="text-[15px] text-text">{event.guests ?? 50}+ Guestlist</span>
+            {!!event.attendeeAvatars?.length && <AvatarGroup srcs={event.attendeeAvatars} size={36} />}
+            <span className="text-[15px] text-text">{(event.guests ?? 0).toLocaleString("en-US")} Guestlist</span>
           </div>
           <div className="flex items-center gap-4">
             <IconCircle>

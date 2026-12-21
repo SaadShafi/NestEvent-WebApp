@@ -1,7 +1,10 @@
 "use client";
 
 import { useRouter } from "next/navigation";
-import { useState } from "react";
+import { useEffect, useState } from "react";
+import { api, errorMessage, isApiError, type Dto } from "@/lib/api";
+import { getEventAccess } from "@/lib/event-access";
+import { ingestEvents } from "@/lib/event-sync";
 import { useNest } from "@/lib/store";
 import { cn } from "@/lib/utils";
 import { FlowPage } from "@/components/shell/flow-layout";
@@ -9,7 +12,7 @@ import { Button } from "@/components/ui/button";
 import { EventCard } from "@/components/ui/event-card";
 import { Textarea } from "@/components/ui/form";
 import { IconStar } from "@/components/ui/icons";
-import { EmptyState } from "@/components/ui/primitives";
+import { EmptyState, Spinner } from "@/components/ui/primitives";
 import { useToast } from "@/components/ui/toast";
 
 /** "Write A Review" — event card on the left, star picker + review on the right. */
@@ -17,25 +20,70 @@ export function WriteReview({ id }: { id: string }) {
   const router = useRouter();
   const toast = useToast();
   const event = useNest((s) => s.events.find((e) => e.id === id));
-  const existing = useNest((s) => s.reviews.find((r) => r.eventId === id));
-  const addReview = useNest((s) => s.addReview);
-  const [rating, setRating] = useState(existing?.rating ?? 0);
+  const [state, setState] = useState<Dto.MyReviewStateDto | null>(null);
+  const [missing, setMissing] = useState(false);
+  const [rating, setRating] = useState(0);
   const [hover, setHover] = useState(0);
-  const [text, setText] = useState(existing?.text ?? "");
+  const [text, setText] = useState("");
+  const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    let live = true;
+    if (!useNest.getState().events.some((e) => e.id === id)) {
+      api.events
+        .get(id, getEventAccess(id))
+        .then((dto) => live && ingestEvents([dto]))
+        .catch(() => live && setMissing(true));
+    }
+    // can this guest review (checked in, event ended) and their existing review to edit
+    api.reviews
+      .mine(id)
+      .then((r) => {
+        if (!live) return;
+        setState(r);
+        if (r.review) {
+          setRating(r.review.rating);
+          setText(r.review.text ?? "");
+        }
+      })
+      .catch((e) => {
+        if (!live) return;
+        setState({ canReview: false, reason: errorMessage(e) });
+      });
+    return () => {
+      live = false;
+    };
+  }, [id]);
 
   if (!event) {
     return (
       <FlowPage title="Write A Review" backHref="/tickets" width="md">
-        <EmptyState title="Event not found" action={<Button href="/tickets">My Tickets</Button>} />
+        {missing ? (
+          <EmptyState title="Event not found" action={<Button href="/tickets">My Tickets</Button>} />
+        ) : (
+          <div className="grid place-items-center py-24">
+            <Spinner />
+          </div>
+        )}
       </FlowPage>
     );
   }
 
-  const submit = () => {
+  const blocked = state != null && !state.canReview && !state.review;
+
+  const submit = async () => {
     if (!rating) return toast("Tap a star to rate your experience", "error");
-    addReview({ eventId: event.id, organizationId: event.organizationId, rating, text: text.trim() });
-    toast("Thanks! Your review has been submitted", "success");
-    router.push(`/events/${event.id}/reviews`);
+    setBusy(true);
+    try {
+      await api.reviews.upsert(event.id, rating, text.trim() || undefined);
+      toast("Thanks! Your review has been submitted", "success");
+      router.push(`/events/${event.id}/reviews`);
+    } catch (e) {
+      if (isApiError(e, "REVIEW_NOT_ALLOWED")) toast(e.message || "You can review an event after it ends, once you've checked in.", "error");
+      else toast(errorMessage(e), "error");
+    } finally {
+      setBusy(false);
+    }
   };
 
   const shown = hover || rating;
@@ -70,11 +118,26 @@ export function WriteReview({ id }: { id: string }) {
             placeholder="Write Review....."
             max={200}
           />
-          <Button variant="white" block size="lg" className="mt-8" onClick={submit}>
+          {blocked && (
+            <p className="mt-4 text-center text-sm text-accent">{reasonText(state?.reason)}</p>
+          )}
+          <Button variant="white" block size="lg" className="mt-8" onClick={submit} loading={busy} disabled={state === null || blocked}>
             Submit Review
           </Button>
         </div>
       </div>
     </FlowPage>
   );
+}
+
+/** Why the guest can't review yet (GET /events/:id/reviews/me `reason`), in words. */
+function reasonText(reason?: string) {
+  if (!reason) return "You can review this event after it ends, once you've checked in.";
+  if (/^[A-Z_]+$/.test(reason) || /^[a-z_]+$/.test(reason)) {
+    const r = reason.toLowerCase();
+    if (r.includes("not_ended") || r.includes("not_over") || r.includes("upcoming")) return "You can review this event once it has ended.";
+    if (r.includes("check") || r.includes("attend") || r.includes("ticket")) return "Only guests who checked in at the event can review it.";
+    return r.replace(/_/g, " ").replace(/^\w/, (c) => c.toUpperCase()) + ".";
+  }
+  return reason;
 }

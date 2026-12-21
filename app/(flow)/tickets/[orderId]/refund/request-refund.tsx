@@ -1,38 +1,72 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
+import { api, errorMessage } from "@/lib/api";
+import { orderFromApi } from "@/lib/api/mappers";
 import { useNest } from "@/lib/store";
-import type { GuestRefund } from "@/lib/types";
 import { orderNumber } from "@/lib/utils";
 import { FlowPage } from "@/components/shell/flow-layout";
 import { Button } from "@/components/ui/button";
 import { Field, Textarea } from "@/components/ui/form";
 import { IconCheck, IconWarn } from "@/components/ui/icons";
-import { EmptyState } from "@/components/ui/primitives";
-import { DetailRow, RadioRow, RefundEventCard, REFUND_REASONS, RequestDetails } from "./refund-ui";
+import { EmptyState, Spinner } from "@/components/ui/primitives";
+import { useToast } from "@/components/ui/toast";
+import { canRequestRefund, loadOrder } from "../order-tickets";
+import {
+  DetailRow,
+  RadioRow,
+  RefundEventCard,
+  REFUND_REASON_API,
+  REFUND_REASONS,
+  refundFromOrder,
+  refundNote,
+  RequestDetails,
+  type RefundView,
+} from "./refund-ui";
 
 type Step = "request" | "review" | "sent";
 
 /** Request Refund → Review Request → Refund Request Sent. */
 export function RequestRefund({ orderId }: { orderId: string }) {
+  const toast = useToast();
   const order = useNest((s) => s.orders.find((o) => o.id === orderId));
   const event = useNest((s) => (order ? s.events.find((e) => e.id === order.eventId) : undefined));
-  const existing = useNest((s) => s.refundRequests.find((r) => r.orderId === orderId));
-  const requestRefund = useNest((s) => s.requestRefund);
 
   const [step, setStep] = useState<Step>("request");
   const [reason, setReason] = useState("");
   const [details, setDetails] = useState("");
   const [tried, setTried] = useState(false);
-  const [sent, setSent] = useState<GuestRefund | null>(null);
+  const [sent, setSent] = useState<RefundView | null>(null);
+  const [submitting, setSubmitting] = useState(false);
+  const [load, setLoad] = useState<{ done: boolean; error?: string }>({ done: false });
 
-  if (!order || !event) {
+  // the order's current status decides whether a refund can still be requested
+  useEffect(() => {
+    let off = false;
+    loadOrder(orderId).then(
+      () => !off && setLoad({ done: true }),
+      (e) => !off && setLoad({ done: true, error: errorMessage(e) }),
+    );
+    return () => {
+      off = true;
+    };
+  }, [orderId]);
+
+  if (!order || !event || !load.done) {
     return (
       <FlowPage title="Request Refund" backHref="/tickets" width="md">
-        <EmptyState title="Order not found" action={<Button href="/tickets">My Tickets</Button>} />
+        {!load.done ? (
+          <div className="grid place-items-center py-24">
+            <Spinner />
+          </div>
+        ) : (
+          <EmptyState title="Order not found" sub={load.error} action={<Button href="/tickets">My Tickets</Button>} />
+        )}
       </FlowPage>
     );
   }
+
+  const existing = ["refund_requested", "refunded", "partially_refunded", "refund_declined"].includes(order.status ?? "");
 
   // A request already exists (and we didn't just send it) → show its status instead.
   if (existing && !sent) {
@@ -47,6 +81,34 @@ export function RequestRefund({ orderId }: { orderId: string }) {
     );
   }
 
+  // only paid purchases can be refunded (RSVPs, free, complimentary and door tickets can't)
+  if (!sent && !canRequestRefund(order)) {
+    return (
+      <FlowPage title="Request Refund" backHref={`/tickets/${order.id}`} width="md">
+        <EmptyState
+          title="Refund not available"
+          sub="Only paid ticket orders can be refunded."
+          action={<Button href={`/tickets/${order.id}`}>Back to Tickets</Button>}
+        />
+      </FlowPage>
+    );
+  }
+
+  const submit = async () => {
+    setSubmitting(true);
+    try {
+      const dto = await api.orders.requestRefund(order.id, REFUND_REASON_API[reason] ?? "other", refundNote(reason, details));
+      useNest.getState().upsertOrders([orderFromApi(dto)]);
+      setSent(refundFromOrder(dto) ?? { status: "pending", reason, details: details.trim() || undefined });
+      setStep("sent");
+    } catch (e) {
+      toast(errorMessage(e), "error");
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const number = order.orderNumber ?? orderNumber(order.id);
   const isOther = reason === REFUND_REASONS[REFUND_REASONS.length - 1];
   const reasonErr = !reason ? "Choose a reason" : isOther && !details.trim() ? "Tell us why you're requesting a refund" : "";
 
@@ -65,7 +127,7 @@ export function RequestRefund({ orderId }: { orderId: string }) {
           </div>
           <div className="flex flex-col gap-3">
             <h3 className="text-[17px] font-semibold text-text">Request Details</h3>
-            <RequestDetails order={order} refund={sent} number={orderNumber(order.id)} />
+            <RequestDetails order={order} refund={sent} number={number} />
           </div>
           <p className="flex items-start gap-3 rounded-[20px] bg-surface-2 px-5 py-4 text-sm text-muted">
             <IconWarn size={18} className="mt-0.5 shrink-0 text-accent" />
@@ -87,7 +149,7 @@ export function RequestRefund({ orderId }: { orderId: string }) {
           <div className="flex flex-col gap-3">
             <h3 className="text-[17px] font-semibold text-text">Refund Request Details</h3>
             <div className="flex flex-col divide-y divide-border rounded-[24px] bg-surface-2 px-6 py-2">
-              <DetailRow k="Order ID" v={orderNumber(order.id)} />
+              <DetailRow k="Order ID" v={number} />
               <DetailRow k="Reason" v={reason} />
               <DetailRow k="Additional Details" v={details.trim() || "—"} />
             </div>
@@ -100,14 +162,7 @@ export function RequestRefund({ orderId }: { orderId: string }) {
             <Button variant="ghost" size="lg" onClick={() => setStep("request")}>
               Edit Request
             </Button>
-            <Button
-              variant="white"
-              size="lg"
-              onClick={() => {
-                setSent(requestRefund({ orderId: order.id, eventId: event.id, reason, details: details.trim() }));
-                setStep("sent");
-              }}
-            >
+            <Button variant="white" size="lg" loading={submitting} onClick={submit}>
               Submit Refund Request
             </Button>
           </div>

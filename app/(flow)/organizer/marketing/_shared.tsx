@@ -1,11 +1,13 @@
 "use client";
 
 import type { ReactNode } from "react";
-import type { CampaignStatus } from "@/lib/types";
 import { FlowPage } from "@/components/shell/flow-layout";
 import { DisplayTitle } from "@/components/ui/primitives";
 
-export const STATUS_TABS: { value: CampaignStatus; label: string }[] = [
+/** Campaign tabs (the API's `view` for SMS blasts; boost statuses are grouped the same way). */
+export type CampaignView = "pending" | "active" | "completed" | "rejected";
+export const STATUS_TABS: { value: CampaignView; label: string }[] = [
+  { value: "pending", label: "Pending" },
   { value: "active", label: "Active" },
   { value: "completed", label: "Completed" },
   { value: "rejected", label: "Rejected" },

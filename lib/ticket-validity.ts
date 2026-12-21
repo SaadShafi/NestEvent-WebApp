@@ -55,3 +55,18 @@ export const VALIDITY_TYPE_LABEL: Record<ValidityRule["type"], string> = {
   date: "Date Only",
   duration: "Duration (After Purchase)",
 };
+
+/**
+ * Validity of an issued ticket as the API reports it (`ticket.validity.display` with validFrom / validUntil).
+ * null when the event has no validity rule for the ticket.
+ */
+export function issuedTicketValidity(
+  v: { display?: ValidityState; validFrom?: string; validUntil?: string } | undefined,
+): { state: ValidityState; from?: Date; until?: Date; dateOnly: boolean } | null {
+  if (!v?.display) return null;
+  const from = parse(v.validFrom);
+  const until = parse(v.validUntil);
+  // date-only windows come back as whole days (midnight → 23:59)
+  const dateOnly = !!from && !!until && from.getHours() === 0 && from.getMinutes() === 0 && until.getHours() === 23 && until.getMinutes() === 59;
+  return { state: v.display, from, until, dateOnly };
+}

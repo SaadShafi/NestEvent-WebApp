@@ -7,6 +7,8 @@ import { AuthCard, AuthSplit } from "@/components/shell/auth-layout";
 import { Button } from "@/components/ui/button";
 import { Field, Input, PasswordInput, PhoneInput } from "@/components/ui/form";
 import { useToast } from "@/components/ui/toast";
+import { api, errorMessage, isApiError, type ApiError } from "@/lib/api";
+import { applyAuthResult } from "@/lib/api/session";
 import { useNest } from "@/lib/store";
 import { isEmail, strongPassword } from "@/lib/utils";
 
@@ -15,7 +17,7 @@ type Errors = Partial<Record<"firstName" | "lastName" | "email" | "phone" | "pas
 export default function SignUpPage() {
   const router = useRouter();
   const toast = useToast();
-  const signUp = useNest((s) => s.signUp);
+  const role = useNest((s) => s.role);
 
   const [firstName, setFirstName] = useState("");
   const [lastName, setLastName] = useState("");
@@ -27,7 +29,7 @@ export default function SignUpPage() {
   const [errors, setErrors] = useState<Errors>({});
   const [busy, setBusy] = useState(false);
 
-  const submit = (e: FormEvent) => {
+  const submit = async (e: FormEvent) => {
     e.preventDefault();
     const next: Errors = {};
     if (!firstName.trim()) next.firstName = "Required";
@@ -39,15 +41,38 @@ export default function SignUpPage() {
     setErrors(next);
     if (Object.keys(next).length) return;
     setBusy(true);
-    signUp({
-      firstName: firstName.trim(),
-      lastName: lastName.trim(),
-      email: email.trim(),
-      phone: `${dial} ${phone.trim()}`,
-    });
-    toast(`Verification code sent to ${email.trim()}`, "success");
-    // Sign Up → OTP → Choose Interests → Profile Setup → Dashboard
-    router.push(`/auth/verify?flow=signup&email=${encodeURIComponent(email.trim())}`);
+    const e164 = `${dial}${phone.replace(/\D/g, "")}`;
+    try {
+      const terms = await api.content.get("terms").catch(() => null);
+      const res = await api.auth.register({
+        firstName: firstName.trim(),
+        lastName: lastName.trim(),
+        email: email.trim(),
+        password,
+        phone: e164,
+        mode: role === "organizer" ? "host" : "guest",
+        acceptedTermsVersion: terms?.version,
+      });
+      applyAuthResult(res, role);
+      try {
+        sessionStorage.setItem("nest.pendingPhone", e164);
+      } catch {
+        /* storage unavailable */
+      }
+      toast(`Verification code sent to ${email.trim()}`, "success");
+      // Sign Up → email code → phone code → Choose Interests → Profile Setup → Dashboard
+      router.push(`/auth/verify?flow=signup&email=${encodeURIComponent(email.trim())}`);
+    } catch (err) {
+      const ae = err as ApiError;
+      if (isApiError(err, "EMAIL_TAKEN")) setErrors({ email: "An account with this email already exists" });
+      else if (isApiError(err, "PHONE_TAKEN")) setErrors({ phone: "This phone number is already in use" });
+      else if (isApiError(err, "WEAK_PASSWORD")) {
+        const f = (ae.details as { failures?: string[] } | undefined)?.failures;
+        setErrors({ password: f?.length ? `Password needs: ${f.join(", ").replace(/_/g, " ")}` : ae.message });
+      } else toast(errorMessage(err), "error");
+    } finally {
+      setBusy(false);
+    }
   };
 
   return (

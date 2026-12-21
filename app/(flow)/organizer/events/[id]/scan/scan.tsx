@@ -1,14 +1,16 @@
 "use client";
 
 import { useRouter } from "next/navigation";
-import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
+import { api, errorMessage } from "@/lib/api";
+import { onRealtime, realtime } from "@/lib/api/realtime";
 import type { EventItem } from "@/lib/types";
 import { cn } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/form";
 import { useToast } from "@/components/ui/toast";
 import { IconCheckCircle, IconWarn } from "@/components/ui/icons";
-import { stamp, useEventOps, type ScanOutcome } from "../_lib/event-ops";
+import { scanTicket, stamp, useLoad, type ScanOutcome } from "../_lib/event-ops";
 import { IconCamera, IconKeypad, IconScan, OpsPage } from "../_lib/ops-ui";
 
 /* The Barcode Detection API isn't in TypeScript's DOM lib yet. */
@@ -43,7 +45,6 @@ export function ScanTickets({ id }: { id: string }) {
 function Scanner({ event }: { event: EventItem }) {
   const toast = useToast();
   const router = useRouter();
-  const { orders, scans, scan } = useEventOps(event);
   const canDetect = useSyncExternalStore(noopSubscribe, () => !!detectorCtor(), () => false);
 
   const videoRef = useRef<HTMLVideoElement>(null);
@@ -57,28 +58,75 @@ function Scanner({ event }: { event: EventItem }) {
   const [torch, setTorch] = useState<boolean | null>(null);
   const [code, setCode] = useState("");
   const [result, setResult] = useState<ScanOutcome | null>(null);
+  const [checking, setChecking] = useState(false);
+  const busyRef = useRef(false);
+
+  // live check-in counts: GET /events/:id/scan/stats + socket scan:update in the door room
+  const statsRes = useLoad(event.id, () => api.tickets.scanStats(event.id));
+  const { reload: reloadCounts, setData: setStats } = statsRes;
+  // recent check-ins: GET /events/:id/tickets?tab=scanned, newest first
+  const recentRes = useLoad(event.id, () => api.tickets.ofEvent(event.id, { tab: "scanned", limit: 100 }));
+  const { reload: reloadRecent } = recentRes;
+  const reloadStats = useCallback(() => {
+    reloadCounts();
+    reloadRecent();
+  }, [reloadCounts, reloadRecent]);
+  const recent = (recentRes.data?.data ?? [])
+    .filter((t) => t.scannedAt)
+    .sort((a, b) => (a.scannedAt! < b.scannedAt! ? 1 : -1))
+    .slice(0, 5)
+    .map((t) => ({ key: t.id, name: t.holderName || t.ticketTypeName, at: t.scannedAt! }));
+  useEffect(() => {
+    realtime.joinDoor(event.id);
+    const off = onRealtime("scan:update", (p) => {
+      if (p.eventId && p.eventId !== event.id) return;
+      const scanned = typeof p.scanned === "number" ? p.scanned : undefined;
+      const total = typeof p.total === "number" ? p.total : undefined;
+      if (scanned != null && total != null) {
+        setStats((s) => ({ ...s, scanned, total }));
+        reloadRecent();
+      } else reloadStats();
+    });
+    return () => {
+      off();
+      realtime.leaveDoor(event.id);
+    };
+  }, [event.id, reloadStats, reloadRecent, setStats]);
+  const stats = {
+    checked: Number(statsRes.data?.scanned ?? statsRes.data?.checkedIn ?? 0),
+    total: Number(statsRes.data?.total ?? 0),
+  };
 
   const handle = useCallback(
-    (raw: string) => {
+    async (raw: string) => {
       const value = raw.trim();
       if (!value) return toast("Enter a ticket code", "error");
-      const out = scan(value);
-      setResult(out);
-      if (out.state === "invalid") {
-        toast(out.reason, "error");
-        return;
+      if (busyRef.current) return;
+      busyRef.current = true;
+      setChecking(true);
+      try {
+        const out = await scanTicket(event.id, value);
+        setResult(out);
+        if (out.state === "invalid") {
+          toast(out.reason, "error");
+          return;
+        }
+        if (out.state === "already") toast(`Already scanned ${stamp(out.scannedAt)}`, "error");
+        else {
+          toast("Ticket checked in", "success");
+          reloadStats();
+        }
+        pausedRef.current = true;
+        router.push(`/organizer/events/${event.id}/ticket/${out.ticket.orderId}`);
+      } catch (e) {
+        toast(errorMessage(e), "error");
+      } finally {
+        busyRef.current = false;
+        setChecking(false);
       }
-      if (out.state === "already") toast(`Already scanned ${stamp(out.scannedAt)}`, "error");
-      else toast("Ticket checked in", "success");
-      pausedRef.current = true;
-      router.push(`/organizer/events/${event.id}/ticket/${out.order.id}`);
     },
-    [scan, toast, router, event.id],
+    [toast, router, event.id, reloadStats],
   );
-
-  useEffect(() => {
-    handleRef.current = handle;
-  }, [handle]);
 
   const stop = useCallback(() => {
     if (timerRef.current) window.clearInterval(timerRef.current);
@@ -159,29 +207,9 @@ function Scanner({ event }: { event: EventItem }) {
   };
 
   const submitManual = () => {
-    handle(code);
+    void handle(code);
     setCode("");
   };
-
-  const testScan = () => {
-    const next = orders.flatMap((o) => (o.refund === "refunded" ? [] : o.tickets)).find((t) => !scans[t.code]);
-    if (!next) return toast("Every ticket for this event is already scanned", "info");
-    handle(next.code);
-  };
-
-  const stats = useMemo(() => {
-    const codes = orders.filter((o) => o.refund !== "refunded").flatMap((o) => o.tickets.map((t) => t.code));
-    const checked = codes.filter((c) => scans[c]).length;
-    return { total: codes.length, checked };
-  }, [orders, scans]);
-
-  const recent = useMemo(() => {
-    const byCode = new Map(orders.flatMap((o) => o.tickets.map((t) => [t.code, { order: o, ticket: t }] as const)));
-    return Object.entries(scans)
-      .sort((a, b) => (a[1] < b[1] ? 1 : -1))
-      .slice(0, 5)
-      .map(([c, at]) => ({ code: c, at, hit: byCode.get(c) }));
-  }, [orders, scans]);
 
   const live = cam === "live";
 
@@ -285,11 +313,8 @@ function Scanner({ event }: { event: EventItem }) {
               autoCapitalize="characters"
               spellCheck={false}
             />
-            <Button type="submit" variant="white" block>
+            <Button type="submit" variant="white" block loading={checking}>
               Check Ticket
-            </Button>
-            <Button type="button" variant="ghost" size="sm" block onClick={testScan}>
-              Test Scan
             </Button>
           </form>
 
@@ -300,8 +325,8 @@ function Scanner({ event }: { event: EventItem }) {
               <span className="text-[15px] font-medium text-text">Recent scans</span>
               <ul className="flex flex-col gap-2">
                 {recent.map((r) => (
-                  <li key={r.code} className="flex items-center justify-between gap-3 text-sm">
-                    <span className="min-w-0 truncate text-text">{r.hit?.order.buyerName ?? r.code}</span>
+                  <li key={r.key} className="flex items-center justify-between gap-3 text-sm">
+                    <span className="min-w-0 truncate text-text">{r.name}</span>
                     <span className="shrink-0 text-xs text-dim">{stamp(r.at)}</span>
                   </li>
                 ))}
@@ -323,7 +348,7 @@ function ResultCard({ result, compact }: { result: ScanOutcome; compact?: boolea
       ? result.reason
       : result.state === "already"
         ? `${result.ticket.ticketTypeName} · first scanned ${stamp(result.scannedAt)}`
-        : `${result.ticket.ticketTypeName}${result.ticket.qty > 1 ? ` × ${result.ticket.qty}` : ""} · checked in`;
+        : `${result.ticket.ticketTypeName} · checked in`;
   return (
     <div
       role="status"
@@ -337,10 +362,11 @@ function ResultCard({ result, compact }: { result: ScanOutcome; compact?: boolea
       {result.state === "valid" ? <IconCheckCircle size={22} className="shrink-0" /> : <IconWarn size={22} className="shrink-0" />}
       <div className="flex min-w-0 flex-col">
         <span className="text-[15px] font-semibold">{title}</span>
-        {!compact && result.state !== "invalid" && <span className="truncate text-sm text-text">{result.order.buyerName}</span>}
+        {!compact && result.state !== "invalid" && <span className="truncate text-sm text-text">{result.holderName}</span>}
         <span className="break-words text-xs text-muted">{sub}</span>
         {result.state === "invalid" && result.code && <span className="mt-1 break-all font-mono text-xs text-dim">{result.code}</span>}
       </div>
+
     </div>
   );
 }

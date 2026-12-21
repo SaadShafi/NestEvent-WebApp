@@ -2,7 +2,8 @@
 
 import Image from "next/image";
 import { useRouter } from "next/navigation";
-import { useEffect, useRef, useState } from "react";
+import { useState } from "react";
+import { api, isApiError } from "@/lib/api";
 import { cn } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
 import { Field, Select, Textarea } from "@/components/ui/form";
@@ -11,25 +12,25 @@ import { DisplayTitle, Spinner } from "@/components/ui/primitives";
 import { useToast } from "@/components/ui/toast";
 import { IconCheckCircle, IconClose } from "@/components/ui/icons";
 import { useDraft, WIZARD } from "../_lib/use-draft";
+import { savedId, saveDraft, wizardErrorMessage } from "../_lib/sync";
 
 type Kind = "flyer" | "caption" | "hashtags";
 
-const FLYERS = ["/images/posters/party.jpg", "/images/posters/night.jpg"];
-const CAPTIONS = [
-  "Midnight Garden opens its gates. One night, one crowd, no ordinary house party. 21+ only.",
-  "The garden blooms after dark. Pull up for house music under the lights. Doors 10PM.",
-];
-const HASHTAGS = ["#MidnightGarden #HouseNight #21Plus #NestEvents #AfterDark", "#GardenAfterDark #HouseMusic #NightBloom #NestEvents #DanceTillDawn"];
 const KINDS: { value: Kind; label: string }[] = [
   { value: "flyer", label: "Flyer" },
   { value: "caption", label: "Caption" },
   { value: "hashtags", label: "Hashtags" },
 ];
 
-const pick = (kind: Kind, i: number) =>
-  kind === "flyer" ? FLYERS[i % FLYERS.length] : kind === "caption" ? CAPTIONS[i % CAPTIONS.length] : HASHTAGS[i % HASHTAGS.length];
-
-const GENERATE_MS = 1200;
+/** URL of the generated flyer, whatever key the API puts it under. */
+function flyerUrl(r: Record<string, unknown>): string | null {
+  for (const k of ["url", "flyer", "imageUrl", "image", "publicUrl"]) {
+    const v = r[k];
+    if (typeof v === "string" && /^https?:\/\//.test(v)) return v;
+  }
+  const ev = r.event as Record<string, unknown> | undefined;
+  return typeof ev?.flyer === "string" ? ev.flyer : null;
+}
 
 export default function AiFlyerPage() {
   const router = useRouter();
@@ -37,38 +38,42 @@ export default function AiFlyerPage() {
   const { draft, patch, ready } = useDraft();
   const [prompt, setPrompt] = useState("Create A Sleek Midnight Garden Flyer For A 21+ House Event");
   const [kind, setKind] = useState<Kind>("flyer");
-  const [index, setIndex] = useState(0);
-  const [generating, setGenerating] = useState(true);
+  const [generating, setGenerating] = useState(false);
   const [result, setResult] = useState<string | null>(null);
   const [saved, setSaved] = useState(false);
-  const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
-  /** Schedules the fake generation; state updates happen inside the timer callback. */
-  const schedule = (k: Kind, nextIndex: number) => {
-    if (timer.current) clearTimeout(timer.current);
-    timer.current = setTimeout(() => {
-      setIndex(nextIndex);
-      setResult(pick(k, nextIndex));
-      setGenerating(false);
-    }, GENERATE_MS);
-  };
-
-  // Initial generation on mount (state already starts in the "generating" phase).
-  useEffect(() => {
-    schedule("flyer", 0);
-    return () => {
-      if (timer.current) clearTimeout(timer.current);
-    };
-  }, []);
-
-  const generate = (k: Kind, nextIndex: number) => {
+  /** POST /events/:id/ai/flyer or /ai/content (needs the draft saved on the server first). */
+  const generate = async (k: Kind) => {
+    if (!prompt.trim()) return toast("Enter a prompt first", "error");
     setGenerating(true);
     setSaved(false);
-    schedule(k, nextIndex);
+    try {
+      const id = savedId(draft) ?? (await saveDraft()).id;
+      if (k === "flyer") {
+        const r = await api.events.aiFlyer(id, { prompt: prompt.trim(), size: "1024x1536", apply: false });
+        const url = flyerUrl(r);
+        if (!url) throw new Error("The AI assistant did not return an image. Try again.");
+        setResult(url);
+      } else {
+        const r = await api.events.aiContent(id, prompt.trim(), false);
+        const text = k === "caption" ? r.caption || r.tagline : r.hashtags?.map((h) => (h.startsWith("#") ? h : `#${h}`)).join(" ");
+        if (!text) throw new Error("The AI assistant returned nothing. Try another prompt.");
+        setResult(text);
+      }
+    } catch (e) {
+      setResult(null);
+      if (isApiError(e, "AI_UNAVAILABLE") || (isApiError(e) && e.status === 503)) {
+        toast("The AI assistant is not available right now. Upload a flyer instead.", "error");
+      } else {
+        toast(wizardErrorMessage(e), "error");
+      }
+    } finally {
+      setGenerating(false);
+    }
   };
 
   const useGenerated = () => {
-    if (!result || generating) return toast("Wait for generation to finish", "info");
+    if (!result || generating) return toast("Generate something first", "info");
     if (kind === "flyer") {
       patch({ flyer: result, cover: result });
       toast("Flyer applied to your event", "success");
@@ -102,7 +107,7 @@ export default function AiFlyerPage() {
               </div>
             </div>
           ) : result === null ? (
-            <div className="grid h-full w-full place-items-center px-6 text-center text-sm text-dim">Removed. Hit Regenerate to create a new {kind}.</div>
+            <div className="grid h-full w-full place-items-center px-6 text-center text-sm text-dim">Hit Regenerate to create a new {kind}.</div>
           ) : isImage ? (
             <Image src={result} alt="Generated flyer" fill sizes="520px" className="object-cover" />
           ) : (
@@ -149,7 +154,8 @@ export default function AiFlyerPage() {
             onChange={(e) => {
               const k = e.target.value as Kind;
               setKind(k);
-              generate(k, 0);
+              setResult(null);
+              setSaved(false);
             }}
             options={KINDS}
           />
@@ -162,10 +168,7 @@ export default function AiFlyerPage() {
           <Button
             variant="primary"
             size="lg"
-            onClick={() => {
-              if (!prompt.trim()) return toast("Enter a prompt first", "error");
-              generate(kind, index + 1);
-            }}
+            onClick={() => void generate(kind)}
             loading={generating}
           >
             Regenerate

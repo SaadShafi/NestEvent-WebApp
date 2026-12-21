@@ -2,37 +2,60 @@
 
 import { useRouter, useSearchParams } from "next/navigation";
 import { useState } from "react";
-import { useNest } from "@/lib/store";
 import type { EventItem, ValidityRule, ValidityType } from "@/lib/types";
 import { uid } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
 import { Field, Input, Select } from "@/components/ui/form";
 import { IconCalendar, IconClock } from "@/components/ui/icons";
 import { useToast } from "@/components/ui/toast";
-import { OpsPage, OpsTitle } from "../../_lib/ops-ui";
+import { LoadState, OpsPage, OpsTitle } from "../../_lib/ops-ui";
 import { ChoiceTiles, InfoNote } from "../../../new/_lib/wizard-ui";
+import { useValidity, validityError } from "../ticket-validity";
 
 /** Figma "Add Validity Rule": Ticket Type, Validity Type, Valid From / Expires At → Save Rule. */
 export function AddValidityRule({ id }: { id: string }) {
   const editId = useSearchParams().get("edit");
   return (
     <OpsPage id={id} width="md">
-      {(event) => {
-        const existing = editId ? event.validity?.rules.find((r) => r.id === editId) : undefined;
-        return <RuleForm key={existing?.id ?? "new"} event={event} existing={existing} />;
-      }}
+      {(event) => <Loader event={event} editId={editId} />}
     </OpsPage>
   );
+}
+
+/** Loads the event's validity config (GET /events/:id/ticket-validity) before showing the form. */
+function Loader({ event, editId }: { event: EventItem; editId: string | null }) {
+  const v = useValidity(event);
+  if (!v.validity) {
+    return (
+      <div className="flex flex-col gap-6">
+        <OpsTitle event={event}>{editId ? "Edit Validity Rule" : "Add Validity Rule"}</OpsTitle>
+        <LoadState loading={v.loading} error={v.error} onRetry={v.reload} />
+      </div>
+    );
+  }
+  const existing = editId ? v.validity.rules.find((r) => r.id === editId) : undefined;
+  return <RuleForm key={existing?.id ?? "new"} event={event} existing={existing} validity={v.validity} save={v.save} />;
 }
 
 /** "2026-12-18T20:00" in local time for datetime-local inputs. */
 const localDateTime = (date: string, time: string) => `${date}T${time}`;
 
-function RuleForm({ event, existing }: { event: EventItem; existing?: ValidityRule }) {
+type Validity = NonNullable<EventItem["validity"]>;
+
+function RuleForm({
+  event,
+  existing,
+  validity,
+  save: put,
+}: {
+  event: EventItem;
+  existing?: ValidityRule;
+  validity: Validity;
+  save: (v: Validity) => Promise<Validity>;
+}) {
   const router = useRouter();
   const toast = useToast();
-  const updateEvent = useNest((s) => s.updateEvent);
-  const validity = event.validity ?? { enabled: true, rules: [] };
+  const [busy, setBusy] = useState(false);
   const taken = new Set(validity.rules.filter((r) => r.id !== existing?.id).map((r) => r.ticketId));
   const options = event.ticketTypes.filter((t) => !taken.has(t.id)).map((t) => ({ value: t.id, label: t.name }));
 
@@ -69,7 +92,7 @@ function RuleForm({ event, existing }: { event: EventItem; existing?: ValidityRu
     );
   }
 
-  const save = () => {
+  const save = async () => {
     if (!ticketId) return setError("Pick a ticket type");
     let rule: ValidityRule;
     if (type === "duration") {
@@ -82,10 +105,16 @@ function RuleForm({ event, existing }: { event: EventItem; existing?: ValidityRu
       rule = { id: existing?.id ?? uid("vr"), ticketId, type, from, until };
     }
     const rules = existing ? validity.rules.map((r) => (r.id === rule.id ? rule : r)) : [...validity.rules, rule];
-    // the first rule switches validity on so it takes effect straight away
-    updateEvent(event.id, { validity: { enabled: event.validity ? validity.enabled : true, rules } });
-    toast(existing ? "Rule updated" : "Validity rule saved", "success");
-    router.push(back);
+    setBusy(true);
+    try {
+      // the first rule switches validity on so it takes effect straight away
+      await put({ enabled: validity.rules.length ? validity.enabled : true, rules });
+      toast(existing ? "Rule updated" : "Validity rule saved", "success");
+      router.push(back);
+    } catch (e) {
+      setError(validityError(e));
+      setBusy(false);
+    }
   };
 
   const inputType = type === "date" ? "date" : "datetime-local";
@@ -95,7 +124,7 @@ function RuleForm({ event, existing }: { event: EventItem; existing?: ValidityRu
       className="flex flex-col gap-6"
       onSubmit={(e) => {
         e.preventDefault();
-        save();
+        void save();
       }}
     >
       <OpsTitle event={event}>{existing ? "Edit Validity Rule" : "Add Validity Rule"}</OpsTitle>
@@ -137,7 +166,7 @@ function RuleForm({ event, existing }: { event: EventItem; existing?: ValidityRu
       </InfoNote>
       {error && <p className="text-sm text-danger">{error}</p>}
 
-      <Button type="submit" variant="primary" size="lg" block>
+      <Button type="submit" variant="primary" size="lg" block loading={busy}>
         Save Rule
       </Button>
     </form>

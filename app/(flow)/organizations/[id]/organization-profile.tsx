@@ -1,84 +1,123 @@
 "use client";
 
-import { useMemo } from "react";
-import { PEOPLE, TOP_ORGANIZERS } from "@/lib/data";
+import { useEffect, useMemo, useState } from "react";
+import { api, errorMessage, isApiError, type Dto } from "@/lib/api";
+import { orgFromApi } from "@/lib/api/mappers";
+import { loadTaxonomy } from "@/lib/api/session";
+import { compact } from "@/lib/data";
+import { categoryLabel, ingestEvents } from "@/lib/event-sync";
 import { useNest } from "@/lib/store";
+import type { EventItem } from "@/lib/types";
 import { FlowPage } from "@/components/shell/flow-layout";
 import { Button } from "@/components/ui/button";
-import { EmptyState } from "@/components/ui/primitives";
+import { EmptyState, Spinner } from "@/components/ui/primitives";
 import { ProfileView, type ProfileData } from "../_components/profile-view";
 
-const DEFAULT_BIO =
-  "It Is A Long Established Fact That A Reader Will Be Distracted By The Readable Content Of A Page When Looking At Its Layout.";
+type Load =
+  | { id: string; status: "ok"; org: Dto.OrganizationDto; summary: Dto.RatingSummaryDto | null; events: EventItem[] }
+  | { id: string; status: "error"; notFound: boolean; message: string };
 
+/** Public organization profile: GET /organizations/:id, its published events, rating summary, follow / message. */
 export function OrganizationProfile({ id }: { id: string }) {
-  const organizations = useNest((s) => s.organizations);
-  const events = useNest((s) => s.events);
+  const [load, setLoad] = useState<Load | null>(null);
+  const [follow, setFollow] = useState<{ id: string; following: boolean; followers: number } | null>(null);
+  const orgCats = useNest((s) => s.taxonomy.org_category);
+  const orgTypes = useNest((s) => s.taxonomy.org_type);
+
+  useEffect(() => {
+    let live = true;
+    void loadTaxonomy("org_category");
+    void loadTaxonomy("org_type");
+    Promise.all([
+      api.organizations.get(id),
+      api.reviews.orgSummary(id).catch(() => null),
+      api.events.list({ organizationId: id, sort: "soon", limit: 50 }).catch(() => ({ data: [] as Dto.EventDto[] })),
+    ])
+      .then(([org, summary, list]) => {
+        if (!live) return;
+        useNest.getState().upsertOrganizations([orgFromApi(org)]);
+        setLoad({ id, status: "ok", org, summary, events: ingestEvents(list.data) });
+        setFollow({ id, following: !!org.following, followers: org.stats?.followers ?? 0 });
+      })
+      .catch((e) => {
+        if (!live) return;
+        const notFound = isApiError(e) && (e.code === "ORGANIZATION_NOT_FOUND" || e.code === "NOT_FOUND" || e.status === 404);
+        setLoad({ id, status: "error", notFound, message: errorMessage(e) });
+      });
+    return () => {
+      live = false;
+    };
+  }, [id]);
+
+  const view = load && load.id === id ? load : null;
+  const followState = follow && follow.id === id ? follow : null;
 
   const profile = useMemo<ProfileData | null>(() => {
-    const org = organizations.find((o) => o.id === id);
-    const orgEvents = events.filter((e) => e.organizationId === id && e.status !== "draft");
-    if (org) {
-      const loc = org.location?.address ?? [org.location?.city, org.location?.country].filter(Boolean).join(", ");
-      return {
-        id: org.id,
-        name: org.name,
-        avatar: org.logo,
-        cover: org.cover ?? orgEvents[0]?.cover,
-        verified: org.verified,
-        title: org.categories[0] ?? org.type,
-        location: loc || undefined,
-        rating: org.rating,
-        bio: org.description ?? DEFAULT_BIO,
-        stats: { posts: orgEvents.length * 3 + 12, followers: org.followers ?? "0", followings: org.team?.length ?? 0 },
-        gallery: orgEvents.length ? orgEvents.flatMap((e) => [e.cover, ...(e.gallery ?? [])]) : ["/images/posters/crowd.jpg", "/images/posters/party.jpg", "/images/posters/night.jpg"],
-        social: org.social,
-      };
-    }
-    const top = TOP_ORGANIZERS.find((o) => o.id === id);
-    if (top) {
-      return {
-        id: top.id,
-        name: top.name,
-        avatar: top.logo,
-        cover: "/images/posters/crowd.jpg",
-        verified: true,
-        title: "Promoter",
-        location: "New York, US",
-        rating: 4.6,
-        bio: DEFAULT_BIO,
-        stats: { posts: 845, followers: "18.4k", followings: 256 },
-        gallery: ["/images/posters/sunset.png", "/images/posters/night.jpg", "/images/posters/party.jpg", "/images/posters/crowd.jpg", "/images/posters/sunset.png", "/images/posters/night.jpg"],
-      };
-    }
-    const person = PEOPLE.find((p) => p.id === id);
-    if (person) {
-      return {
-        id: person.id,
-        name: person.name,
-        avatar: person.avatar,
-        cover: person.cover,
-        verified: person.verified,
-        title: person.title,
-        location: person.location,
-        rating: person.rating,
-        bio: person.bio,
-        stats: person.stats ?? { posts: 0, followers: person.followers ?? "0", followings: 0 },
-        gallery: person.gallery ?? [],
-        social: person.social,
-      };
-    }
-    return null;
-  }, [organizations, events, id]);
+    if (!view || view.status !== "ok") return null;
+    const o = view.org;
+    const loc = o.location?.city
+      ? [o.location.city, o.location.country].filter(Boolean).join(", ")
+      : o.location?.address;
+    const gallery = view.events.flatMap((e) => [e.cover, ...(e.gallery ?? [])].filter(Boolean).map((src) => ({ src, eventId: e.id })));
+    return {
+      id: o.id,
+      name: o.name,
+      avatar: o.logo,
+      cover: o.cover ?? view.events[0]?.cover,
+      verified: o.verified,
+      title: o.categories[0] ? categoryLabel(orgCats, o.categories[0]) : categoryLabel(orgTypes, o.type),
+      location: loc || undefined,
+      rating: view.summary?.avg ?? o.rating?.avg ?? undefined,
+      bio: o.description,
+      stats: {
+        posts: o.stats?.events ?? view.events.length,
+        followers: compact(followState?.followers ?? o.stats?.followers ?? 0),
+        followings: 0,
+      },
+      gallery,
+      social: o.socials,
+      messageUserId: o.ownerId,
+    };
+  }, [view, followState, orgCats, orgTypes]);
 
-  if (!profile) {
+  if (!view) {
     return (
       <FlowPage title="Details" backHref="/search" width="md">
-        <EmptyState title="Organization not found" action={<Button href="/search">Back to Search</Button>} />
+        <div className="grid min-h-[40vh] place-items-center">
+          <Spinner />
+        </div>
       </FlowPage>
     );
   }
 
-  const orgEvents = events.filter((e) => e.organizationId === id && e.status !== "draft");
-  return <ProfileView profile={profile} events={orgEvents} backTitle="Details" backHref="/search" />;
+  if (view.status === "error" || !profile) {
+    const notFound = view.status === "error" && view.notFound;
+    return (
+      <FlowPage title="Details" backHref="/search" width="md">
+        <EmptyState
+          title={notFound ? "Organization not found" : "Couldn't load this organization"}
+          sub={!notFound && view.status === "error" ? view.message : undefined}
+          action={<Button href="/search">Back to Search</Button>}
+        />
+      </FlowPage>
+    );
+  }
+
+  const toggleFollow = async () => {
+    const r = followState?.following ? await api.social.unfollowOrg(id) : await api.social.followOrg(id);
+    const following = r.state !== "none";
+    setFollow((cur) => ({ id, following, followers: typeof r.followers === "number" ? r.followers : Math.max(0, (cur?.followers ?? 0) + (following ? 1 : -1)) }));
+    return following;
+  };
+
+  return (
+    <ProfileView
+      profile={profile}
+      events={view.events}
+      following={!!followState?.following}
+      onToggleFollow={toggleFollow}
+      backTitle="Details"
+      backHref="/search"
+    />
+  );
 }

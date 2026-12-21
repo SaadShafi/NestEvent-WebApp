@@ -2,12 +2,14 @@
 
 import Link from "next/link";
 import { useMemo, useState } from "react";
+import { errorMessage } from "@/lib/api";
 import { formatEventDate } from "@/lib/data";
 import type { EventItem } from "@/lib/types";
 import { Avatar, EmptyState } from "@/components/ui/primitives";
+import { useToast } from "@/components/ui/toast";
 import { IconChevronRight } from "@/components/ui/icons";
-import { ticketCount, ticketLabel, ticketUnits, useEventOps } from "../_lib/event-ops";
-import { OpsPage, UnderlineTabs } from "../_lib/ops-ui";
+import { ticketCount, ticketLabel, useEventOrders } from "../_lib/event-ops";
+import { LoadMore, LoadState, OpsPage, UnderlineTabs } from "../_lib/ops-ui";
 
 type Tab = "scanned" | "not";
 const TABS: { value: Tab; label: string }[] = [
@@ -25,28 +27,36 @@ export function Orders({ id }: { id: string }) {
 
 /** Orders (Figma): Scanned / Not Scanned tabs, one card per order → Orders #NG… detail. */
 function OrdersList({ event }: { event: EventItem }) {
-  const { orders, scans } = useEventOps(event);
+  const toast = useToast();
+  const { orders, loading, error, reload, hasMore, loadingMore, loadMore } = useEventOrders(event);
   const [tab, setTab] = useState<Tab>("scanned");
 
+  // only orders that hold admissions: paid / refund requested / partly refunded (not pending, expired, cancelled, refunded)
   const rows = useMemo(
     () =>
       orders
-        .filter((o) => o.refund !== "refunded")
-        .filter((o) => {
-          const scanned = ticketUnits(o).some((u) => scans[u.key]);
-          return tab === "scanned" ? scanned : !scanned;
-        }),
-    [orders, scans, tab],
+        .filter((o) => ["paid", "refund_requested", "refund_declined", "partially_refunded"].includes(o.status))
+        .filter((o) => (tab === "scanned" ? o.scannedCount > 0 : o.scannedCount === 0)),
+    [orders, tab],
   );
+  const more = () => loadMore().catch((e) => toast(errorMessage(e), "error"));
 
   return (
     <div className="flex max-w-[640px] flex-col gap-8">
       <UnderlineTabs tabs={TABS} value={tab} onChange={setTab} />
 
-      {rows.length === 0 ? (
+      {loading || (error && !orders.length) ? (
+        <LoadState loading={loading} error={error} onRetry={reload} />
+      ) : rows.length === 0 ? (
         <EmptyState
-          title={tab === "scanned" ? "No scanned tickets yet" : "Every order is scanned"}
-          sub={tab === "scanned" ? "Orders appear here once one of their tickets is scanned at the door." : "Nothing left to check in."}
+          title={tab === "scanned" ? "No scanned tickets yet" : orders.length ? "Every order is scanned" : "No orders yet"}
+          sub={
+            tab === "scanned"
+              ? "Orders appear here once one of their tickets is scanned at the door."
+              : orders.length
+                ? "Nothing left to check in."
+                : "No orders for this event yet."
+          }
         />
       ) : (
         <div className="flex flex-col gap-6">
@@ -80,6 +90,7 @@ function OrdersList({ event }: { event: EventItem }) {
           })}
         </div>
       )}
+      <LoadMore show={hasMore && !loading} loading={loadingMore} onClick={more} />
     </div>
   );
 }

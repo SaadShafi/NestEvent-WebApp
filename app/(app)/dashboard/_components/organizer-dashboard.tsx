@@ -3,7 +3,9 @@
 import Image from "next/image";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { useMemo, useState, type ReactNode } from "react";
+import { useEffect, useMemo, useState, type ReactNode } from "react";
+import { api, errorMessage } from "@/lib/api";
+import { eventFromApi, memberFromApi } from "@/lib/api/mappers";
 import { compact } from "@/lib/data";
 import { useNest } from "@/lib/store";
 import type { EventItem, Organization, TeamMember } from "@/lib/types";
@@ -11,7 +13,7 @@ import { cn, uid } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
 import { EventCard } from "@/components/ui/event-card";
 import { Select } from "@/components/ui/form";
-import { Avatar, EmptyState, Modal } from "@/components/ui/primitives";
+import { Avatar, EmptyState, Modal, Spinner } from "@/components/ui/primitives";
 import { useToast } from "@/components/ui/toast";
 import {
   IconAnalytics,
@@ -29,7 +31,18 @@ import {
 } from "@/components/ui/icons";
 import { BarChart } from "./charts";
 import { IconDollar, IconFlash, IconSpark, IconTrendUp, IconWallet } from "./dashboard-icons";
-import { compactMoney, conversionRate, eventStats, hash, isMyEvent, isMyOrg, sumStats } from "./org-stats";
+import {
+  compactMoney,
+  conversionRate,
+  eventStats,
+  isoDay,
+  isMyOrg,
+  parseAnalytics,
+  parseDashboard,
+  sumStats,
+  type AnalyticsData,
+  type DashboardData,
+} from "./org-stats";
 
 type Tab = "events" | "organizations" | "team" | "analytics" | "marketing";
 
@@ -88,19 +101,31 @@ function HeaderStat({ icon, value, label }: { icon: ReactNode; value: string; la
 }
 
 /** Figma: "Dashboard" + subtitle + tabs on the left, Events / Tickets Sold / Earnings tiles on the right. */
-function DashboardHeader({ events, tabs }: { events: EventItem[]; tabs: ReactNode }) {
-  const orders = useNest((s) => s.orders);
-  const totals = useMemo(() => sumStats(events.map((e) => eventStats(e, orders))), [events, orders]);
+function DashboardHeader({
+  events,
+  dash,
+  tabs,
+  switcher,
+}: {
+  events: EventItem[];
+  /** GET /organizations/:orgId/dashboard totals; null while loading / unavailable */
+  dash: DashboardData | null;
+  tabs: ReactNode;
+  switcher?: ReactNode;
+}) {
+  const derived = useMemo(() => sumStats(events.map((e) => eventStats(e))), [events]);
+  const totals = dash ? { events: dash.events || events.length, sold: dash.sold, revenue: dash.revenue } : { events: events.length, ...derived };
 
   return (
     <section className="flex flex-col gap-6 xl:flex-row xl:items-start xl:justify-between">
       <div className="flex min-w-0 flex-col">
         <h1 className="text-[26px] font-semibold text-text">Dashboard</h1>
         <p className="mt-1 text-[15px] text-text/90">Monitor Complaints and Search for User Issues</p>
+        {switcher && <div className="mt-4 sm:max-w-[320px]">{switcher}</div>}
         <div className="mt-6 xl:mt-12">{tabs}</div>
       </div>
       <div className="grid w-full grid-cols-3 gap-2.5 sm:gap-4 xl:w-auto xl:grid-cols-[repeat(3,150px)]">
-        <HeaderStat value={compact(events.length)} label="Events" icon={<IconStar size={17} />} />
+        <HeaderStat value={compact(totals.events)} label="Events" icon={<IconStar size={17} />} />
         <HeaderStat value={compact(totals.sold)} label="Tickets Sold" icon={<IconStar size={17} />} />
         <Link href="/organizer/wallet" className="min-w-0 rounded-[24px] transition hover:brightness-110" aria-label="Earnings — open wallet">
           <HeaderStat value={compactMoney(totals.revenue)} label="Earnings" icon={<IconDollar size={17} />} />
@@ -208,13 +233,46 @@ function TeamCard({ member, orgName, editHref, onDelete }: { member: TeamMember;
   );
 }
 
+type Member = ReturnType<typeof memberFromApi>;
+
 function TeamTab({ orgs }: { orgs: Organization[] }) {
   const toast = useToast();
-  const updateOrganization = useNest((s) => s.updateOrganization);
-  const [pending, setPending] = useState<{ member: TeamMember; org: Organization } | null>(null);
+  const [pending, setPending] = useState<{ member: Member; org: Organization } | null>(null);
+  const [removing, setRemoving] = useState(false);
+  // GET /organizations/:orgId/members for every organization (members + pending invites, owner excluded)
+  const [byOrg, setByOrg] = useState<Record<string, Member[]> | null>(null);
+  const orgKey = orgs.map((o) => o.id).join(",");
 
-  const members = orgs.flatMap((org) => (org.team ?? []).map((member) => ({ member, org })));
+  useEffect(() => {
+    let alive = true;
+    const ids = orgKey ? orgKey.split(",") : [];
+    Promise.all(ids.map((id) => api.organizations.members(id).then((list) => [id, list.filter((m) => m.role !== "owner").map(memberFromApi)] as const).catch(() => [id, []] as const)))
+      .then((pairs) => alive && setByOrg(Object.fromEntries(pairs)));
+    return () => {
+      alive = false;
+    };
+  }, [orgKey]);
+
+  const members = orgs.flatMap((org) => (byOrg?.[org.id] ?? []).map((member) => ({ member, org })));
   const addHref = orgs[0] ? `/organizer/organization/${orgs[0].id}/team` : "/organizer/organization/new";
+
+  const remove = async () => {
+    if (!pending) return;
+    setRemoving(true);
+    try {
+      if (pending.member.kind === "invite") await api.organizations.revokeInvite(pending.org.id, pending.member.id);
+      else await api.organizations.removeMember(pending.org.id, pending.member.id);
+      setByOrg((m) => (m ? { ...m, [pending.org.id]: (m[pending.org.id] ?? []).filter((x) => x.id !== pending.member.id) } : m));
+      setPending(null);
+      toast("Team member removed", "success");
+    } catch (e) {
+      toast(errorMessage(e), "error");
+    } finally {
+      setRemoving(false);
+    }
+  };
+
+  if (!byOrg) return <Spinner />;
 
   return (
     <div className="flex flex-col gap-4">
@@ -245,16 +303,7 @@ function TeamTab({ orgs }: { orgs: Organization[] }) {
           <Button variant="ghost" onClick={() => setPending(null)}>
             Cancel
           </Button>
-          <Button
-            variant="danger"
-            icon={<IconTrash size={16} />}
-            onClick={() => {
-              if (!pending) return;
-              updateOrganization(pending.org.id, { team: (pending.org.team ?? []).filter((m) => m.id !== pending.member.id) });
-              setPending(null);
-              toast("Team member removed", "success");
-            }}
-          >
+          <Button variant="danger" icon={<IconTrash size={16} />} loading={removing} onClick={() => void remove()}>
             Delete
           </Button>
         </div>
@@ -267,38 +316,49 @@ function TeamTab({ orgs }: { orgs: Organization[] }) {
 /* Analytics                                                           */
 /* ------------------------------------------------------------------ */
 
-const WEEK = [
-  { label: "Mon", share: 0.62 },
-  { label: "Tue", share: 0.48 },
-  { label: "Wed", share: 0.55 },
-  { label: "Thu", share: 0.3 },
-  { label: "Fri", share: 1 },
-  { label: "Sat", share: 0.46 },
-  { label: "Sun", share: 0.7 },
-];
+const WEEKDAY = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
 
-function AnalyticsTab({ events }: { events: EventItem[] }) {
-  const orders = useNest((s) => s.orders);
+/** GET /organizations/:orgId/analytics (last 30 days, optionally one event): tiles, weekly visits, sales, promo. */
+function AnalyticsTab({ orgId, events }: { orgId: string; events: EventItem[] }) {
+  const toast = useToast();
   const [eventId, setEventId] = useState("");
   const selected = events.find((e) => e.id === eventId);
+  const key = `${orgId}:${eventId}`;
+  const [res, setRes] = useState<{ key: string; data: AnalyticsData | null } | null>(null);
 
-  const stats = useMemo(() => {
-    const source = selected ? [selected] : events;
-    const list = source.map((e) => ({ e, s: eventStats(e, orders) }));
-    const totals = sumStats(list.map((x) => x.s));
-    // promo codes aren't stored on the web yet: a stable 8–17% share of each event's revenue
-    const promo = list.reduce((n, x) => n + x.s.revenue * (0.08 + (hash(x.e.id) % 10) / 100), 0);
-    return { ...totals, promo };
-  }, [selected, events, orders]);
+  useEffect(() => {
+    let alive = true;
+    api.organizations
+      .analytics(orgId, { from: isoDay(29), to: isoDay(0), granularity: "day", eventId: eventId || undefined })
+      .then((raw) => alive && setRes({ key, data: parseAnalytics(raw) }))
+      .catch((e) => {
+        if (!alive) return;
+        setRes({ key, data: null });
+        toast(errorMessage(e, "Could not load analytics"), "error");
+      });
+    return () => {
+      alive = false;
+    };
+  }, [orgId, eventId, key, toast]);
 
+  const loading = !res || res.key !== key;
+  const a = loading ? null : res.data;
+  const stats = {
+    revenue: a?.revenue ?? 0,
+    visits: a?.views ?? 0,
+    sold: a?.sold ?? 0,
+    promo: a?.promoRevenue ?? 0,
+  };
+
+  // last 7 days of the daily series (page views), one bar per weekday
   const week = useMemo(() => {
-    const seed = hash(selected?.id ?? "all-events");
-    const perDay = stats.visits / 7;
-    return WEEK.map((d, i) => {
-      const value = Math.round(perDay * d.share * (0.8 + ((seed >> i) % 30) / 100) * 1.4);
-      return { label: d.label, value, tooltip: compact(value) };
+    const byDay = new Map((a?.series ?? []).map((p) => [p.label.slice(0, 10), p.views]));
+    return Array.from({ length: 7 }, (_, i) => {
+      const day = isoDay(6 - i);
+      const value = byDay.get(day) ?? 0;
+      return { label: WEEKDAY[new Date(`${day}T12:00:00`).getDay()], value, tooltip: compact(value) };
     });
-  }, [selected, stats.visits]);
+  }, [a]);
 
   return (
     <div className="flex flex-col gap-5">
@@ -309,6 +369,7 @@ function AnalyticsTab({ events }: { events: EventItem[] }) {
           onChange={(e) => setEventId(e.target.value)}
           options={[{ value: "", label: "All events" }, ...events.map((e) => ({ value: e.id, label: e.title }))]}
         />
+        {loading && <Spinner className="h-5 w-5" />}
       </div>
 
       <div className="grid grid-cols-3 gap-2.5 sm:gap-4">
@@ -331,7 +392,7 @@ function AnalyticsTab({ events }: { events: EventItem[] }) {
           }
         />
         <StatTile
-          value={conversionRate(stats.sold, stats.visits)}
+          value={a?.conversion != null ? `${a.conversion.toFixed(1)}%` : conversionRate(stats.sold, stats.visits)}
           label="Conversion"
           icon={
             <StatIcon>
@@ -459,8 +520,12 @@ function MarketingHubTab({ events }: { events: EventItem[] }) {
 /** Organizer Home (Figma): Dashboard title + stat tiles, then Events / Organizations / Team / Analytics / Marketing Hub. */
 export function OrganizerDashboard() {
   const router = useRouter();
-  const allEvents = useNest((s) => s.events);
+  const toast = useToast();
+  const hydrated = useNest((s) => s.hydrated);
   const allOrgs = useNest((s) => s.organizations);
+  const myOrgs = useNest((s) => s.myOrgs);
+  const activeOrgId = useNest((s) => s.activeOrgId);
+  const setActiveOrg = useNest((s) => s.setActiveOrg);
   const setDraft = useNest((s) => s.setDraft);
   // marketing screens link back with ?tab=marketing (the shell only mounts this on the client)
   const [tab, setTab] = useState<Tab>(() => {
@@ -468,13 +533,74 @@ export function OrganizerDashboard() {
     return TABS.find((x) => x.value === t)?.value ?? "events";
   });
 
-  const events = useMemo(() => allEvents.filter(isMyEvent), [allEvents]);
-  const orgs = useMemo(() => allOrgs.filter(isMyOrg), [allOrgs]);
+  // Door Managers only get the Scanner and the Guest list, never the host dashboard
+  const manageable = useMemo(() => myOrgs.filter((o) => o.role === "owner" || o.role === "event_manager"), [myOrgs]);
+  const orgId = manageable.some((o) => o.id === activeOrgId) ? activeOrgId! : manageable[0]?.id ?? null;
+  const orgs = useMemo(() => allOrgs.filter((o) => isMyOrg(o) && manageable.some((m) => m.id === o.id)), [allOrgs, manageable]);
+
+  const [eventsRes, setEventsRes] = useState<{ orgId: string; list: EventItem[] } | null>(null);
+  const [dashRes, setDashRes] = useState<{ orgId: string; data: DashboardData | null } | null>(null);
+  const events = eventsRes?.orgId === orgId ? eventsRes.list : [];
+  const eventsLoading = !!orgId && eventsRes?.orgId !== orgId;
+  const dash = dashRes?.orgId === orgId ? dashRes.data : null;
+
+  useEffect(() => {
+    if (orgId && orgId !== activeOrgId) setActiveOrg(orgId);
+  }, [orgId, activeOrgId, setActiveOrg]);
+
+  useEffect(() => {
+    if (!orgId) return;
+    let alive = true;
+    api.events
+      .ofOrganization(orgId, { tab: "all", limit: 100 })
+      .then((res) => {
+        if (!alive) return;
+        const list = res.data.map(eventFromApi);
+        useNest.getState().upsertEvents(list);
+        setEventsRes({ orgId, list });
+      })
+      .catch((e) => {
+        if (!alive) return;
+        setEventsRes({ orgId, list: [] });
+        toast(errorMessage(e), "error");
+      });
+    api.organizations
+      .dashboard(orgId)
+      .then((raw) => alive && setDashRes({ orgId, data: parseDashboard(raw) }))
+      .catch(() => alive && setDashRes({ orgId, data: null }));
+    return () => {
+      alive = false;
+    };
+  }, [orgId, toast]);
 
   const createEvent = () => {
     setDraft({ id: uid("draft"), step: 1 });
     router.push("/organizer/events/new/details");
   };
+
+  if (hydrated && myOrgs.length > 0 && manageable.length === 0) {
+    return (
+      <EmptyState
+        title="Door Manager access"
+        sub="You can scan tickets and see the guest list for the events you were added to."
+        action={
+          <Button variant="primary" href="/organizer/events">
+            My Events
+          </Button>
+        }
+      />
+    );
+  }
+
+  const switcher =
+    manageable.length > 1 ? (
+      <Select
+        value={orgId ?? ""}
+        onChange={(e) => setActiveOrg(e.target.value)}
+        options={manageable.map((o) => ({ value: o.id, label: allOrgs.find((x) => x.id === o.id)?.name ?? "Organization" }))}
+        aria-label="Organization"
+      />
+    ) : undefined;
 
   const tabs = (
     <div className="-mx-4 overflow-x-auto px-4 [scrollbar-width:none] md:mx-0 md:px-0">
@@ -498,10 +624,12 @@ export function OrganizerDashboard() {
 
   return (
     <div className="flex flex-col gap-8">
-      <DashboardHeader events={events} tabs={tabs} />
+      <DashboardHeader events={events} dash={dash} tabs={tabs} switcher={switcher} />
 
       {tab === "events" &&
-        (events.length === 0 ? (
+        (eventsLoading ? (
+          <Spinner />
+        ) : events.length === 0 ? (
           <EmptyState
             title="No events yet"
             sub="Create your first event and it will show up here."
@@ -529,7 +657,7 @@ export function OrganizerDashboard() {
       )}
 
       {tab === "team" && <TeamTab orgs={orgs} />}
-      {tab === "analytics" && <AnalyticsTab events={events} />}
+      {tab === "analytics" && (orgId ? <AnalyticsTab orgId={orgId} events={events} /> : <EmptyState title="No organization yet" sub="Create an organization to see its analytics." />)}
       {tab === "marketing" && <MarketingHubTab events={events} />}
     </div>
   );

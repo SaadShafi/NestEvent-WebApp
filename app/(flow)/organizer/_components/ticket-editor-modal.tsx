@@ -20,7 +20,8 @@ export function TicketEditorModal({
 }: {
   ticket: TicketType | null;
   onClose: () => void;
-  onSave: (t: TicketType) => void;
+  /** May return a promise (PATCH /events/:id/ticket-types/:ttId); the form stays busy until it settles. */
+  onSave: (t: TicketType) => void | Promise<void>;
 }) {
   return (
     <Modal open={!!ticket} onClose={onClose} title="Edit Ticket Type">
@@ -29,17 +30,23 @@ export function TicketEditorModal({
   );
 }
 
-function EditorForm({ initial, onClose, onSave }: { initial: TicketType; onClose: () => void; onSave: (t: TicketType) => void }) {
+function EditorForm({ initial, onClose, onSave }: { initial: TicketType; onClose: () => void; onSave: (t: TicketType) => void | Promise<void> }) {
   const [form, setForm] = useState<TicketType>(initial);
+  const [saving, setSaving] = useState(false);
   const set = <K extends keyof TicketType>(k: K, v: TicketType[K]) => setForm((f) => ({ ...f, [k]: v }));
 
   return (
     <form
       className="flex flex-col gap-4"
-      onSubmit={(e) => {
+      onSubmit={async (e) => {
         e.preventDefault();
-        if (!form.name.trim()) return;
-        onSave(form);
+        if (!form.name.trim() || saving) return;
+        setSaving(true);
+        try {
+          await onSave(form);
+        } finally {
+          setSaving(false);
+        }
       }}
     >
       <Field label="Ticket Name">
@@ -68,7 +75,7 @@ function EditorForm({ initial, onClose, onSave }: { initial: TicketType; onClose
         <Button type="button" variant="ghost" onClick={onClose}>
           Cancel
         </Button>
-        <Button type="submit" variant="white">
+        <Button type="submit" variant="white" loading={saving}>
           Save Changes
         </Button>
       </div>

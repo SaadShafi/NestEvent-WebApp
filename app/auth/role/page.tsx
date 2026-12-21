@@ -6,7 +6,11 @@ import { useRouter } from "next/navigation";
 import { useEffect, useState } from "react";
 import { AuthSplit } from "@/components/shell/auth-layout";
 import { NestLogo } from "@/components/ui/nest-logo";
+import { Spinner } from "@/components/ui/primitives";
 import { IconCheckCircle } from "@/components/ui/icons";
+import { useToast } from "@/components/ui/toast";
+import { api, errorMessage } from "@/lib/api";
+import { setMe } from "@/lib/api/session";
 import { useNest } from "@/lib/store";
 import type { Role } from "@/lib/types";
 import { cn } from "@/lib/utils";
@@ -33,6 +37,8 @@ export default function RolePage() {
   const hydrated = useNest((s) => s.hydrated);
   const setRole = useNest((s) => s.setRole);
   const [role, setLocal] = useState<Role>("guest");
+  const [busy, setBusy] = useState(false);
+  const toast = useToast();
 
   useEffect(() => {
     // Sync the selection from the persisted store once it has hydrated.
@@ -40,9 +46,24 @@ export default function RolePage() {
     if (hydrated) setLocal(storedRole);
   }, [hydrated, storedRole]);
 
-  const start = () => {
-    setRole(role);
-    router.push(user ? "/dashboard" : "/auth/sign-in");
+  const start = async () => {
+    if (!user) {
+      // remembered for sign-up (mode) and the UI after sign-in
+      setRole(role);
+      router.push("/auth/sign-in");
+      return;
+    }
+    setBusy(true);
+    try {
+      // same account, guest ↔ host mode
+      setMe(await api.users.setMode(role === "organizer" ? "host" : "guest"), role);
+      setRole(role);
+      router.push("/dashboard");
+    } catch (e) {
+      toast(errorMessage(e), "error");
+    } finally {
+      setBusy(false);
+    }
   };
 
   return (
@@ -82,9 +103,10 @@ export default function RolePage() {
         <button
           type="button"
           onClick={start}
-          className="mt-8 h-13 w-full rounded-full border border-border bg-[#0b0b0b] text-[15px] font-semibold text-text transition hover:bg-surface-3"
+          disabled={busy}
+          className="mt-8 h-13 w-full rounded-full border border-border bg-[#0b0b0b] text-[15px] font-semibold text-text transition hover:bg-surface-3 disabled:opacity-60"
         >
-          Get Started
+          {busy ? <Spinner className="h-4 w-4 align-middle" /> : "Get Started"}
         </button>
         {!user && (
           <Link href="/dashboard" className="mt-5 text-sm font-medium text-muted hover:text-text lg:hidden">

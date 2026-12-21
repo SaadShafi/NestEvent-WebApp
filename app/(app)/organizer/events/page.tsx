@@ -1,15 +1,17 @@
 "use client";
 
 import { useRouter } from "next/navigation";
-import { useMemo, useState } from "react";
+import { useEffect, useState } from "react";
+import { api, errorMessage, type HostTab } from "@/lib/api";
+import { eventFromApi } from "@/lib/api/mappers";
 import { useNest } from "@/lib/store";
-import { eventRole } from "@/lib/team-role";
 import type { EventItem } from "@/lib/types";
 import { uid } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
 import { EventCard } from "@/components/ui/event-card";
 import { PillTabs } from "@/components/ui/form";
-import { EmptyState, PageTitle } from "@/components/ui/primitives";
+import { EmptyState, PageTitle, Spinner } from "@/components/ui/primitives";
+import { useToast } from "@/components/ui/toast";
 
 type Tab = "live" | "draft" | "past";
 
@@ -19,28 +21,42 @@ const TABS: { value: Tab; label: string }[] = [
   { value: "past", label: "Past" },
 ];
 
-function isPast(e: EventItem, today: string) {
-  return e.status === "past" || e.endDate < today;
-}
+/** UI tab → GET /events/mine tab ("drafts" includes events in review). */
+const API_TAB: Record<Tab, HostTab> = { live: "live", draft: "drafts", past: "past" };
 
 export default function MyEventsPage() {
   const router = useRouter();
+  const toast = useToast();
   const role = useNest((s) => s.role);
   const setRole = useNest((s) => s.setRole);
-  const events = useNest((s) => s.events);
-  const organizations = useNest((s) => s.organizations);
-  const user = useNest((s) => s.user);
+  const signedIn = useNest((s) => !!s.user);
   const setDraft = useNest((s) => s.setDraft);
   const [tab, setTab] = useState<Tab>("live");
+  // events across all my organizations (owner, event manager and door manager)
+  const [lists, setLists] = useState<Partial<Record<Tab, EventItem[]>>>({});
+  const shown = lists[tab] ?? [];
+  const loading = signedIn && !lists[tab];
 
-  // own events + events of organizations the user joined as Event / Door Manager
-  const mine = useMemo(() => events.filter((e) => eventRole(e, organizations, user)), [events, organizations, user]);
-  const today = new Date().toISOString().slice(0, 10);
-  const shown = useMemo(() => {
-    if (tab === "draft") return mine.filter((e) => e.status === "draft");
-    if (tab === "past") return mine.filter((e) => isPast(e, today));
-    return mine.filter((e) => e.status === "live" && !isPast(e, today));
-  }, [mine, tab, today]);
+  useEffect(() => {
+    if (!signedIn) return;
+    let alive = true;
+    api.events
+      .mine({ tab: API_TAB[tab], limit: 100 })
+      .then((res) => {
+        if (!alive) return;
+        const items = res.data.map(eventFromApi);
+        useNest.getState().upsertEvents(items);
+        setLists((l) => ({ ...l, [tab]: items }));
+      })
+      .catch((e) => {
+        if (!alive) return;
+        toast(errorMessage(e), "error");
+        setLists((l) => ({ ...l, [tab]: l[tab] ?? [] }));
+      });
+    return () => {
+      alive = false;
+    };
+  }, [tab, signedIn, toast]);
 
   const createEvent = () => {
     setDraft({ id: uid("draft"), step: 1 });
@@ -65,7 +81,9 @@ export default function MyEventsPage() {
 
       <PillTabs tabs={TABS} value={tab} onChange={setTab} className="w-full max-w-[790px]" />
 
-      {shown.length === 0 ? (
+      {loading ? (
+        <Spinner />
+      ) : shown.length === 0 ? (
         <EmptyState
           title={tab === "draft" ? "No drafts yet" : tab === "past" ? "No past events" : "No live events"}
           sub="Create an event and it will show up here once it is saved."

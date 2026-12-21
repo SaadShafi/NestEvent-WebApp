@@ -1,30 +1,57 @@
 "use client";
 
 import { useState, type ReactNode } from "react";
-import { useNest } from "@/lib/store";
+import { api, errorMessage, isApiError } from "@/lib/api";
+import { eventFromApi } from "@/lib/api/mappers";
 import type { DoorSalesSettings, EventItem } from "@/lib/types";
 import { Button } from "@/components/ui/button";
 import { Checkbox, Toggle } from "@/components/ui/form";
 import { IconCard, IconChevronRight, IconTicket } from "@/components/ui/icons";
 import { Modal } from "@/components/ui/primitives";
 import { useToast } from "@/components/ui/toast";
-import { IconCash, IconScan, OpsPage, OpsTitle } from "../_lib/ops-ui";
+import { IconCash, IconScan, OpsPage, OpsTitle, type OpsContext } from "../_lib/ops-ui";
 import { ChoicePills } from "../../new/_lib/wizard-ui";
 import { doorSettings, ISSUANCE_LABEL, PAYMENT_LABEL } from "./_shared";
 
 /** Figma "Door Sales (In-Person)": enable toggle + settings (tickets, payment methods, issuance). */
 export function DoorSalesSetup({ id }: { id: string }) {
-  return <OpsPage id={id} width="md">{(event) => <Setup event={event} />}</OpsPage>;
+  return <OpsPage id={id} width="md">{(event, ctx) => <Setup event={event} ctx={ctx} />}</OpsPage>;
 }
 
 type Sheet = "tickets" | "payment" | "issuance" | null;
 
-function Setup({ event }: { event: EventItem }) {
+function Setup({ event, ctx }: { event: EventItem; ctx: OpsContext }) {
   const toast = useToast();
-  const updateEvent = useNest((s) => s.updateEvent);
-  const settings = doorSettings(event);
+  // ticket issuance has no API field: kept for this screen only
+  const [issuance, setIssuance] = useState<DoorSalesSettings["issuance"]>(event.doorSales?.issuance ?? "qr");
+  const settings = { ...doorSettings(event), issuance };
   const [sheet, setSheet] = useState<Sheet>(null);
-  const save = (patch: Partial<DoorSalesSettings>) => updateEvent(event.id, { doorSales: { ...settings, ...patch } });
+  const [saving, setSaving] = useState(false);
+
+  /** PATCH /events/:id { doorSales: { enabled, ticketTypeIds, tender }, version } */
+  const save = async (patch: Partial<DoorSalesSettings>, done?: string) => {
+    if (patch.issuance) setIssuance(patch.issuance);
+    const next = { ...settings, ...patch };
+    if (!("enabled" in patch) && !("ticketIds" in patch) && !("payment" in patch)) return true;
+    setSaving(true);
+    try {
+      const dto = await api.events.update(event.id, {
+        doorSales: { enabled: next.enabled, ticketTypeIds: next.ticketIds, tender: next.payment },
+        version: event.version,
+      });
+      ctx.setEvent(eventFromApi(dto));
+      if (done) toast(done, next.enabled ? "success" : "info");
+      return true;
+    } catch (e) {
+      if (isApiError(e, "VERSION_CONFLICT")) {
+        toast("This event was changed somewhere else. We reloaded it, try again.", "error");
+        ctx.reload();
+      } else toast(errorMessage(e), "error");
+      return false;
+    } finally {
+      setSaving(false);
+    }
+  };
   const selected = event.ticketTypes.filter((t) => settings.ticketIds.includes(t.id));
 
   return (
@@ -46,10 +73,11 @@ function Setup({ event }: { event: EventItem }) {
         <Toggle
           checked={settings.enabled}
           label="Enable Door Sales"
+          disabled={saving}
           onChange={(v) => {
+            if (saving) return;
             if (v && event.ticketTypes.length === 0) return toast("Add a ticket type to the event first", "error");
-            save({ enabled: v });
-            toast(v ? "Door sales enabled" : "Door sales turned off", v ? "success" : "info");
+            void save({ enabled: v }, v ? "Door sales enabled" : "Door sales turned off");
           }}
         />
       </div>
@@ -81,8 +109,7 @@ function Setup({ event }: { event: EventItem }) {
         <ChoicePills
           value={settings.payment}
           onChange={(payment) => {
-            save({ payment });
-            setSheet(null);
+            void save({ payment }).then((ok) => ok && setSheet(null));
           }}
           options={[
             { value: "cash", label: "Cash" },
@@ -95,7 +122,7 @@ function Setup({ event }: { event: EventItem }) {
         <ChoicePills
           value={settings.issuance}
           onChange={(issuance) => {
-            save({ issuance });
+            void save({ issuance });
             setSheet(null);
           }}
           options={[
@@ -132,9 +159,10 @@ function TicketsSheet({
   event: EventItem;
   value: string[];
   onClose: () => void;
-  onSave: (ids: string[]) => void;
+  onSave: (ids: string[]) => Promise<boolean>;
 }) {
   const [ids, setIds] = useState(value);
+  const [busy, setBusy] = useState(false);
   return (
     <Modal open={open} onClose={onClose} title="Select Tickets to Sell">
       <div className="flex flex-col gap-3 rounded-[22px] bg-surface px-5 py-4">
@@ -149,9 +177,12 @@ function TicketsSheet({
         className="mt-5"
         block
         disabled={ids.length === 0}
-        onClick={() => {
-          onSave(event.ticketTypes.filter((t) => ids.includes(t.id)).map((t) => t.id));
-          onClose();
+        loading={busy}
+        onClick={async () => {
+          setBusy(true);
+          const ok = await onSave(event.ticketTypes.filter((t) => ids.includes(t.id)).map((t) => t.id));
+          setBusy(false);
+          if (ok) onClose();
         }}
       >
         Save

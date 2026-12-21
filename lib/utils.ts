@@ -1,3 +1,5 @@
+import type { MediaPurpose } from "@/lib/api/types";
+
 export function cn(...parts: Array<string | number | bigint | boolean | null | undefined>) {
   return parts.filter((p): p is string => typeof p === "string" && p.length > 0).join(" ");
 }
@@ -101,6 +103,24 @@ export async function uploadFiles(files: File[] | FileList): Promise<Uploaded[]>
   } catch {
     return Promise.all(list.map(localFile));
   }
+}
+
+/**
+ * Upload files to the Nest API for a media purpose (presign → PUT → confirm), compressing photos first.
+ * Unlike `uploadFiles` there is no local fallback: the API only accepts its own public URLs.
+ */
+export async function uploadFilesTo(
+  files: File[] | FileList,
+  purpose: MediaPurpose,
+): Promise<(Uploaded & { size: number })[]> {
+  const { uploadFile } = await import("@/lib/api/endpoints");
+  const list = await Promise.all(Array.from(files).map(shrinkImage));
+  return Promise.all(
+    list.map(async (f) => {
+      const r = await uploadFile(f, purpose);
+      return { url: r.url, name: r.name, type: r.type || f.type || "application/octet-stream", size: f.size };
+    }),
+  );
 }
 
 export function strongPassword(p: string) {

@@ -1,47 +1,205 @@
 "use client";
 
-import { useCallback, useMemo, useSyncExternalStore } from "react";
-import { PEOPLE } from "@/lib/data";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { api, fromCents, isApiError, type Paged } from "@/lib/api";
+import { eventFromApi, orderFromApi } from "@/lib/api/mappers";
+import type { OrderDto, OrderStatusDto, ScanResultDto, TicketDto } from "@/lib/api/types";
 import { useNest } from "@/lib/store";
 import type { EventItem, OrderTicket } from "@/lib/types";
-import { formatValidity, ticketValidity } from "@/lib/ticket-validity";
-import { hashString as hash, orderNumber } from "@/lib/utils";
 
 /**
- * Organizer event operations (orders, door scanning, refunds, complimentary tickets).
- * The global store only knows the signed-in user's own purchases, so each event is padded
- * with deterministic demo orders; everything the organizer does here lives in sessionStorage.
+ * Organizer event operations (orders, door scanning, refunds, complimentary tickets, door sales)
+ * backed by the Nest API. Money in the UI types is dollars (mapped from API cents).
  */
 
-export type OrderSource = "purchase" | "demo" | "comp" | "door";
+/* ---------- generic loaders ---------- */
+
+/**
+ * Runs `load` whenever `key` changes (null = don't load). `reload()` refetches in the background
+ * and keeps the current data on screen.
+ */
+export function useLoad<T>(key: string | null, load: () => Promise<T>) {
+  const loadRef = useRef(load);
+  useEffect(() => {
+    loadRef.current = load;
+  });
+  const [state, setState] = useState<{ key: string | null; data?: T; error?: unknown; done: boolean }>({ key: null, done: false });
+  const [nonce, setNonce] = useState(0);
+
+  useEffect(() => {
+    if (!key) return;
+    let live = true;
+    loadRef.current().then(
+      (data) => live && setState({ key, data, done: true }),
+      (error) => live && setState((s) => ({ key, data: s.key === key ? s.data : undefined, error, done: true })),
+    );
+    return () => {
+      live = false;
+    };
+  }, [key, nonce]);
+
+  const fresh = state.key === key;
+  const reload = useCallback(() => setNonce((n) => n + 1), []);
+  const setData = useCallback((fn: (prev: T | undefined) => T | undefined) => setState((s) => ({ ...s, data: fn(s.data) })), []);
+  return {
+    data: fresh ? state.data : undefined,
+    error: fresh ? state.error : undefined,
+    loading: !!key && (!fresh || !state.done),
+    reload,
+    setData,
+  };
+}
+
+/** Page-by-page list (`{ data, pagination }`) with "load more". Reloads from page 1 when `key` changes. */
+export function usePaged<T>(key: string | null, fetchPage: (page: number) => Promise<Paged<T>>) {
+  const fetchRef = useRef(fetchPage);
+  useEffect(() => {
+    fetchRef.current = fetchPage;
+  });
+  const first = useLoad<Paged<T>>(key, () => fetchRef.current(1));
+  const [more, setMore] = useState<{ key: string | null; base?: Paged<T>; pages: Paged<T>[] }>({ key: null, pages: [] });
+  const [loadingMore, setLoadingMore] = useState(false);
+
+  // extra pages belong to the first page they were loaded after; a reload drops them
+  const extra = more.key === key && more.base === first.data ? more.pages : [];
+  const items = [...(first.data?.data ?? []), ...extra.flatMap((p) => p.data)];
+  const last = extra.length ? extra[extra.length - 1].pagination : first.data?.pagination;
+  const page = last?.page ?? 1 + extra.length;
+  const hasMore = !!last && (last.totalPages != null ? page < last.totalPages : (last.total ?? 0) > items.length);
+
+  const loadMore = async () => {
+    if (!hasMore || loadingMore) return;
+    setLoadingMore(true);
+    try {
+      const next = await fetchRef.current(page + 1);
+      setMore({ key, base: first.data, pages: [...extra, next] });
+    } finally {
+      setLoadingMore(false);
+    }
+  };
+
+  return {
+    items,
+    total: first.data?.pagination.total,
+    loading: first.loading,
+    error: first.error,
+    hasMore,
+    loadingMore,
+    loadMore,
+    reload: first.reload,
+  };
+}
+
+/* ---------- event ---------- */
+
+export type OpsEventStatus = "loading" | "ready" | "missing" | "error";
+
+/** Loads the event from the API (GET /events/:id), keeps the store copy fresh and returns it. */
+export function useOpsEvent(id: string) {
+  const cached = useNest((s) => s.events.find((e) => e.id === id));
+  const res = useLoad<EventItem>(id, async () => {
+    const ev = eventFromApi(await api.events.get(id));
+    useNest.getState().upsertEvents([ev]);
+    return ev;
+  });
+  const missing = !!res.error && (isApiError(res.error, "NOT_FOUND") || isApiError(res.error, "INVALID_ID") || isApiError(res.error, "EVENT_NOT_FOUND") || (isApiError(res.error) && res.error.status === 404));
+  const event = res.data ?? (res.error ? undefined : cached);
+  const status: OpsEventStatus = res.data ? "ready" : missing ? "missing" : res.error ? "error" : "loading";
+  const { setData } = res;
+  const setEvent = useCallback(
+    (ev: EventItem) => {
+      useNest.getState().upsertEvents([ev]);
+      setData(() => ev);
+    },
+    [setData],
+  );
+  return { event, status, error: res.error, reload: res.reload, setEvent };
+}
+
+/* ---------- orders ---------- */
+
+export type OrderSource = OrderDto["source"];
 export type RefundStatus = "pending" | "refunded" | "declined";
 
 export interface OpsOrder {
   id: string;
   number: string;
   eventId: string;
+  organizationId: string;
   buyerName: string;
   buyerAvatar?: string;
+  buyerEmail?: string;
+  buyerPhone?: string;
+  /** one row per issued ticket when the API returned tickets, otherwise one per order line */
   tickets: OrderTicket[];
   tax: number;
   total: number;
   createdAt: string;
   source: OrderSource;
-  guestList: boolean;
+  status: OrderStatusDto;
   refund?: RefundStatus;
+  ticketCount: number;
+  scannedCount: number;
+  raw: OrderDto;
 }
 
-export interface CompTicket {
-  id: string;
-  recipientName: string;
-  recipientAvatar?: string;
-  recipientContact: string;
-  ticketTypeId: string;
-  ticketTypeName: string;
-  qty: number;
-  code: string;
-  createdAt: string;
+export function refundStatusOf(status: OrderStatusDto): RefundStatus | undefined {
+  if (status === "refund_requested") return "pending";
+  if (status === "refunded" || status === "partially_refunded") return "refunded";
+  if (status === "refund_declined") return "declined";
+  return undefined;
 }
+
+export function opsOrder(o: OrderDto): OpsOrder {
+  const order = orderFromApi(o);
+  const scanned = o.tickets?.filter((t) => t.scannedAt || t.status === "used").length;
+  return {
+    id: o.id,
+    number: o.orderNumber.startsWith("#") ? o.orderNumber : `#${o.orderNumber}`,
+    eventId: o.eventId,
+    organizationId: o.organizationId,
+    buyerName: order.buyer?.name || o.contact?.email || (o.source === "door" ? `Door Sale · ${o.door?.tender === "card" ? "Card" : "Cash"}` : "Guest"),
+    buyerAvatar: o.buyer?.avatar,
+    buyerEmail: o.buyer?.email ?? o.contact?.email,
+    buyerPhone: o.buyer?.phone ?? o.contact?.phone,
+    tickets: order.tickets,
+    tax: fromCents(o.tax),
+    total: fromCents(o.total),
+    createdAt: o.createdAt,
+    source: o.source,
+    status: o.status,
+    refund: refundStatusOf(o.status),
+    ticketCount: o.ticketCount ?? order.tickets.reduce((n, t) => n + t.qty, 0),
+    scannedCount: o.scannedCount ?? scanned ?? 0,
+    raw: o,
+  };
+}
+
+export interface OrderQuery {
+  status?: OrderStatusDto;
+  source?: OrderSource;
+  q?: string;
+}
+
+/** GET /organizations/:orgId/orders?eventId=… (paged). */
+export function useEventOrders(event: EventItem | undefined, query: OrderQuery = {}) {
+  const orgId = event?.organizationId;
+  const key = event && orgId ? `${orgId}:${event.id}:${query.status ?? ""}:${query.source ?? ""}:${query.q ?? ""}` : null;
+  const list = usePaged<OrderDto>(key, (page) =>
+    api.orders.ofOrganization(orgId!, { eventId: event!.id, status: query.status, source: query.source, q: query.q || undefined, page, limit: 50 }),
+  );
+  return { ...list, orders: list.items.map(opsOrder) };
+}
+
+/* ---------- refunds ---------- */
+
+const REFUND_REASON: Record<string, string> = {
+  cannot_attend: "I can no longer attend.",
+  scheduling_conflict: "Scheduling conflict.",
+  found_better_option: "Found a better option.",
+  personal_emergency: "Personal emergency.",
+  other: "Other",
+};
 
 export interface RefundRequest {
   id: string;
@@ -51,343 +209,136 @@ export interface RefundRequest {
   status: RefundStatus;
 }
 
+export function refundRequestOf(o: OrderDto): RefundRequest {
+  const order = opsOrder(o);
+  const key = o.refund?.reason ?? "";
+  const label = REFUND_REASON[key] ?? (key ? key.replace(/_/g, " ") : "No reason given");
+  const note = typeof o.refund?.note === "string" ? o.refund.note : "";
+  return {
+    id: o.id,
+    order,
+    reason: note ? (key === "other" ? note : `${label} — ${note}`) : label,
+    requestedAt: o.refund?.requestedAt ?? o.createdAt,
+    status: order.refund ?? "pending",
+  };
+}
+
+/** GET /organizations/:orgId/refund-requests?eventId=…&tab=… (paged). */
+export function useRefundRequests(event: EventItem | undefined, tab: "pending" | "resolved" | "all") {
+  const orgId = event?.organizationId;
+  const key = event && orgId ? `${orgId}:${event.id}:${tab}` : null;
+  const list = usePaged<OrderDto>(key, (page) => api.orders.refundRequests(orgId!, { eventId: event!.id, tab, page, limit: 50 }));
+  return { ...list, refunds: list.items.map(refundRequestOf) };
+}
+
+/** Summary used by the event page (pending refund badge). */
+export function useEventOps(event: EventItem | undefined) {
+  const { refunds } = useRefundRequests(event, "pending");
+  return { refunds };
+}
+
+/* ---------- scanning ---------- */
+
 export type ScanOutcome =
-  | { state: "valid" | "already"; order: OpsOrder; ticket: OrderTicket; scannedAt: string }
-  | { state: "invalid"; code: string; reason: string };
+  | { state: "valid" | "already"; ticket: TicketDto; holderName: string; holderAvatar?: string; scannedAt: string; raw: ScanResultDto }
+  | { state: "invalid"; code: string; reason: string; raw?: ScanResultDto };
 
-/* ---------- deterministic helpers ---------- */
+const fmtDateTime = (iso?: string) =>
+  iso ? new Date(iso).toLocaleString("en-US", { month: "short", day: "numeric", year: "numeric", hour: "numeric", minute: "2-digit" }) : "";
 
-export { orderNumber };
-
-/** Small seeded PRNG (mulberry32) so demo data is stable per event. */
-function rng(seed: number) {
-  let a = seed;
-  return () => {
-    a = (a + 0x6d2b79f5) >>> 0;
-    let t = a;
-    t = Math.imul(t ^ (t >>> 15), t | 1);
-    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
-    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-  };
+/** Human reason for a scan result that does not admit the guest. */
+export function scanReason(res: ScanResultDto): string {
+  const v = res.ticket?.validity;
+  switch (res.result) {
+    case "invalid":
+      return "No ticket with this code exists for this event.";
+    case "wrong_event":
+      return "This ticket belongs to a different event.";
+    case "not_valid":
+      return res.message || "This ticket isn't valid for entry.";
+    case "expired":
+      return v?.validUntil ? `This ticket expired on ${fmtDateTime(v.validUntil)} and is no longer valid for entry.` : "This ticket has expired and is no longer valid for entry.";
+    case "not_yet_valid":
+      return v?.validFrom ? `This ticket is only valid from ${fmtDateTime(v.validFrom)}.` : "This ticket isn't valid yet.";
+    case "revoked":
+      return "This ticket was revoked and is no longer valid.";
+    case "refunded":
+      return "This ticket was refunded and is no longer valid.";
+    case "refund_pending":
+      return "A refund is pending for this ticket, so it can't be checked in.";
+    default:
+      return res.message || "This ticket can't be checked in.";
+  }
 }
 
-const CODE_CHARS = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+const holderOf = (res: ScanResultDto) => {
+  const h = res.holder ?? {};
+  const name = (typeof h.name === "string" && h.name) || res.ticket?.holderName || (typeof h.email === "string" ? h.email : "") || "Guest";
+  return { holderName: name, holderAvatar: typeof h.avatar === "string" ? h.avatar : undefined };
+};
 
-function seededCode(rand: () => number) {
-  let out = "NEST-";
-  for (let i = 0; i < 10; i++) out += CODE_CHARS[Math.floor(rand() * CODE_CHARS.length)];
-  return out;
-}
-
-/** Codes are compared without separators / case so "nest xxxx" still matches. */
-export function normalizeCode(code: string) {
-  const raw = code.trim().split("|").pop() ?? "";
-  return raw.toUpperCase().replace(/[^A-Z0-9]/g, "");
-}
-
-const GUESTS = PEOPLE.filter((p) => p.avatar.includes("/avatars/"));
-
-/** Stable, fake phone numbers for the guest directory. */
-export function guestPhone(id: string) {
-  const n = String(hash(id)).padStart(10, "0").slice(-7);
-  return `+1 (555) ${n.slice(0, 3)}-${n.slice(3)}`;
-}
-
-export const COMP_GUESTS = GUESTS.map((p) => ({
-  id: p.id,
-  name: p.name,
-  avatar: p.avatar,
-  phone: guestPhone(p.id),
-  email: `${p.name.toLowerCase().replace(/[^a-z]+/g, ".").replace(/^\.|\.$/g, "")}@email.com`,
-}));
-
-const REFUND_REASONS = [
-  "I can no longer attend because of a family emergency.",
-  "Bought the wrong ticket type by mistake.",
-  "The event date clashes with a work trip.",
-  "Charged twice for the same order.",
-  "Feeling unwell and won't be able to make it.",
-];
-
-function demoOrders(event: EventItem): OpsOrder[] {
-  const rand = rng(hash(event.id));
-  const types = event.ticketTypes.length
-    ? event.ticketTypes
-    : [{ id: "ga", name: "General Admission", price: event.price || 25 }];
-  const base = new Date(event.createdAt ?? `${event.startDate}T12:00:00`).getTime();
-  const origin = Number.isNaN(base) ? Date.UTC(2026, 0, 1) : base;
-
-  return Array.from({ length: 8 }, (_, i) => {
-    const person = GUESTS[(i + (hash(event.id) % GUESTS.length)) % GUESTS.length];
-    const type = types[Math.floor(rand() * types.length)];
-    const qty = 1 + Math.floor(rand() * 3);
-    const subtotal = qty * type.price;
-    const tax = Math.round(subtotal * 0.0102 * 100) / 100;
-    const id = `${event.id}-demo-${i}`;
+/** POST /events/:id/scan → outcome for the scanner UI. Network/API errors throw. */
+export async function scanTicket(eventId: string, code: string): Promise<ScanOutcome> {
+  const res = await api.tickets.scan(eventId, code.trim());
+  if ((res.result === "valid" || res.result === "already_used") && res.ticket) {
+    stashScan(res);
     return {
-      id,
-      number: orderNumber(id),
-      eventId: event.id,
-      buyerName: person.name,
-      buyerAvatar: person.avatar,
-      tickets: [
-        {
-          id: `${id}-t`,
-          ticketTypeId: type.id,
-          ticketTypeName: type.name,
-          qty,
-          unitPrice: type.price,
-          code: seededCode(rand),
-        },
-      ],
-      tax,
-      total: Math.round((subtotal + tax) * 100) / 100,
-      createdAt: new Date(origin + (i + 1) * 7.5 * 3600_000).toISOString(),
-      source: "demo" as const,
-      guestList: /guest/i.test(type.name),
+      state: res.result === "valid" ? "valid" : "already",
+      ticket: res.ticket,
+      ...holderOf(res),
+      scannedAt: res.ticket.scannedAt ?? new Date().toISOString(),
+      raw: res,
     };
-  });
+  }
+  return { state: "invalid", code: code.trim(), reason: scanReason(res), raw: res };
 }
 
-/** Seeded refund requests: indexes into the demo orders + their initial status. */
-const REFUND_SEED: { order: number; status: RefundStatus }[] = [
-  { order: 1, status: "pending" },
-  { order: 3, status: "pending" },
-  { order: 4, status: "pending" },
-  { order: 6, status: "refunded" },
-  { order: 7, status: "declined" },
-];
+/** The holder screen reads the last scan of an order (door managers can't open host order detail). */
+const scanKey = (orderId: string) => `nest:scan:${orderId}`;
 
-/* ---------- sessionStorage-backed state ---------- */
-
-const listeners = new Set<() => void>();
-
-function subscribe(cb: () => void) {
-  listeners.add(cb);
-  window.addEventListener("storage", cb);
-  return () => {
-    listeners.delete(cb);
-    window.removeEventListener("storage", cb);
-  };
-}
-
-function readRaw(key: string) {
+function stashScan(res: ScanResultDto) {
+  if (!res.ticket) return;
   try {
-    return sessionStorage.getItem(key);
+    sessionStorage.setItem(scanKey(res.ticket.orderId), JSON.stringify(res));
+  } catch {
+    /* storage unavailable */
+  }
+}
+
+export function readScan(orderId: string): ScanResultDto | null {
+  try {
+    const raw = sessionStorage.getItem(scanKey(orderId));
+    return raw ? (JSON.parse(raw) as ScanResultDto) : null;
   } catch {
     return null;
   }
 }
 
-/** JSON value in sessionStorage shared by every component using the same key. `fallback` must be a stable constant. */
-function useSessionValue<T>(key: string, fallback: T) {
-  const raw = useSyncExternalStore(subscribe, () => readRaw(key), () => null);
-  const value = useMemo<T>(() => {
-    if (!raw) return fallback;
-    try {
-      return JSON.parse(raw) as T;
-    } catch {
-      return fallback;
-    }
-  }, [raw, fallback]);
-  const update = useCallback(
-    (fn: (prev: T) => T) => {
-      let prev = fallback;
-      const current = readRaw(key);
-      if (current) {
-        try {
-          prev = JSON.parse(current) as T;
-        } catch {
-          /* keep fallback */
-        }
-      }
-      try {
-        sessionStorage.setItem(key, JSON.stringify(fn(prev)));
-      } catch {
-        /* storage unavailable: nothing to persist */
-      }
-      listeners.forEach((l) => l());
-    },
-    [key, fallback],
-  );
-  return [value, update] as const;
+/** Code to send to /scan for a ticket row: the QR payload when known, else the plain code. */
+export const scanCodeOf = (t: Pick<OrderTicket, "qrPayload" | "code">) => t.qrPayload || t.code;
+
+/** True when the row is a real issued ticket (not an order line placeholder). */
+export const isIssued = (t: OrderTicket) => !!t.status;
+
+/* ---------- door sales hand-off ---------- */
+
+const saleKey = (orderId: string) => `nest:door-sale:${orderId}`;
+
+export function stashSale(orderId: string, value: unknown) {
+  try {
+    sessionStorage.setItem(saleKey(orderId), JSON.stringify(value));
+  } catch {
+    /* storage unavailable */
+  }
 }
 
-const NO_SCANS: Record<string, string> = {};
-const NO_COMPS: CompTicket[] = [];
-const NO_REFUNDS: Record<string, RefundStatus> = {};
-
-const keyFor = (eventId: string, part: string) => `nest:event-ops:${eventId}:${part}`;
-
-/** Everything the organizer ops screens need for one event. */
-export function useEventOps(event: EventItem | undefined) {
-  const eventId = event?.id ?? "none";
-  const storeOrders = useNest((s) => s.orders);
-  const doorOrders = useNest((s) => s.doorOrders);
-  const user = useNest((s) => s.user);
-  const [scans, setScans] = useSessionValue(keyFor(eventId, "scans"), NO_SCANS);
-  const [comps, setComps] = useSessionValue(keyFor(eventId, "comps"), NO_COMPS);
-  const [refundState, setRefundState] = useSessionValue(keyFor(eventId, "refunds"), NO_REFUNDS);
-
-  const demo = useMemo(() => (event ? demoOrders(event) : []), [event]);
-  const guestRefunds = useNest((s) => s.refundRequests);
-  const setGuestRefund = useNest((s) => s.setRefundStatus);
-
-  const purchases = useMemo<OpsOrder[]>(() => {
-    const buyer = user ? `${user.firstName} ${user.lastName}`.trim() : "Guest";
-    return storeOrders
-      .filter((o) => o.eventId === eventId)
-      .map((o) => ({
-        id: o.id,
-        number: orderNumber(o.id),
-        eventId: o.eventId,
-        buyerName: o.address?.fullName || buyer,
-        buyerAvatar: user?.avatar,
-        tickets: o.tickets,
-        tax: o.tax,
-        total: o.total,
-        createdAt: o.createdAt,
-        source: "purchase",
-        guestList: o.tickets.some((t) => /guest/i.test(t.ticketTypeName)),
-      }));
-  }, [storeOrders, eventId, user]);
-
-  // tickets the organizer sold in person (Door Sales)
-  const doorSales = useMemo<OpsOrder[]>(
-    () =>
-      doorOrders
-        .filter((o) => o.eventId === eventId)
-        .map((o) => ({
-          id: o.id,
-          number: orderNumber(o.id),
-          eventId: o.eventId,
-          buyerName: `Door Sale · ${o.payment === "card" ? "Card" : "Cash"}`,
-          tickets: o.tickets,
-          tax: o.tax,
-          total: o.total,
-          createdAt: o.createdAt,
-          source: "door",
-          guestList: false,
-        })),
-    [doorOrders, eventId],
-  );
-
-  const refunds = useMemo<RefundRequest[]>(() => {
-    const rand = rng(hash(`${eventId}-refunds`));
-    const seeded = REFUND_SEED.filter((s) => demo[s.order]).map((s, i) => {
-      const order = demo[s.order];
-      const id = `${order.id}-refund`;
-      return {
-        id,
-        order,
-        reason: REFUND_REASONS[Math.floor(rand() * REFUND_REASONS.length)],
-        requestedAt: new Date(new Date(order.createdAt).getTime() + (i + 2) * 5 * 3600_000).toISOString(),
-        status: refundState[id] ?? s.status,
-      };
-    });
-    // Requests the signed-in guest made from My Tickets (their status lives in the store).
-    const fromGuests = guestRefunds
-      .filter((r) => r.eventId === eventId)
-      .flatMap((r) => {
-        const order = purchases.find((o) => o.id === r.orderId);
-        if (!order) return [];
-        return [
-          {
-            id: r.id,
-            order,
-            reason: r.details ? `${r.reason} — ${r.details}` : r.reason,
-            requestedAt: r.createdAt,
-            status: r.status,
-          },
-        ];
-      });
-    return [...fromGuests, ...seeded];
-  }, [demo, eventId, refundState, guestRefunds, purchases]);
-
-  const orders = useMemo<OpsOrder[]>(() => {
-    const complimentary: OpsOrder[] = comps.map((c) => ({
-      id: c.id,
-      number: orderNumber(c.id),
-      eventId,
-      buyerName: c.recipientName,
-      buyerAvatar: c.recipientAvatar,
-      tickets: [{ id: `${c.id}-t`, ticketTypeId: c.ticketTypeId, ticketTypeName: c.ticketTypeName, qty: c.qty, unitPrice: 0, code: c.code }],
-      tax: 0,
-      total: 0,
-      createdAt: c.createdAt,
-      source: "comp",
-      guestList: true,
-    }));
-    const refundByOrder = new Map(refunds.map((r) => [r.order.id, r.status]));
-    return [...purchases, ...doorSales, ...complimentary, ...demo]
-      .map((o) => ({ ...o, refund: refundByOrder.get(o.id) }))
-      .sort((a, b) => (a.createdAt < b.createdAt ? 1 : -1));
-  }, [purchases, doorSales, eventId, comps, demo, refunds]);
-
-  /** Looks a code up without marking it (used before confirming a scan). */
-  const lookup = useCallback(
-    (code: string) => {
-      const n = normalizeCode(code);
-      if (!n) return null;
-      for (const order of orders) {
-        const ticket = order.tickets.find((t) => normalizeCode(t.code) === n);
-        if (ticket) return { order, ticket };
-      }
-      return null;
-    },
-    [orders],
-  );
-
-  /** Validates a scanned / typed code and checks the ticket in when it's valid. */
-  const scan = useCallback(
-    (code: string): ScanOutcome => {
-      const found = lookup(code);
-      if (!found) {
-        const elsewhere = storeOrders.some(
-          (o) => o.eventId !== eventId && o.tickets.some((t) => normalizeCode(t.code) === normalizeCode(code)),
-        );
-        return {
-          state: "invalid",
-          code: code.trim(),
-          reason: elsewhere ? "This ticket belongs to a different event." : "No ticket with this code exists for this event.",
-        };
-      }
-      if (found.order.refund === "refunded") {
-        return { state: "invalid", code: found.ticket.code, reason: "This ticket was refunded and is no longer valid." };
-      }
-      // Ticket Validity rules: outside its window a ticket can't be checked in
-      const validity = ticketValidity(event, found.ticket.ticketTypeId, found.order.createdAt);
-      if (validity?.state === "expired") {
-        return { state: "invalid", code: found.ticket.code, reason: `This ticket expired on ${formatValidity(validity.until)} and is no longer valid for entry.` };
-      }
-      if (validity?.state === "upcoming") {
-        return { state: "invalid", code: found.ticket.code, reason: `This ticket is only valid from ${formatValidity(validity.from)}.` };
-      }
-      const prev = scans[found.ticket.code];
-      if (prev) return { state: "already", ...found, scannedAt: prev };
-      const now = new Date().toISOString();
-      setScans((s) => ({ ...s, [found.ticket.code]: now }));
-      return { state: "valid", ...found, scannedAt: now };
-    },
-    [lookup, storeOrders, eventId, event, scans, setScans],
-  );
-
-  const markScanned = useCallback(
-    (ticketCode: string) => setScans((s) => (s[ticketCode] ? s : { ...s, [ticketCode]: new Date().toISOString() })),
-    [setScans],
-  );
-
-  const addComp = useCallback((c: CompTicket) => setComps((list) => [c, ...list]), [setComps]);
-
-  const resolveRefund = useCallback(
-    (id: string, status: Exclude<RefundStatus, "pending">) => {
-      if (guestRefunds.some((r) => r.id === id)) setGuestRefund(id, status);
-      else setRefundState((s) => ({ ...s, [id]: status }));
-    },
-    [setRefundState, guestRefunds, setGuestRefund],
-  );
-
-  return { orders, scans, scan, lookup, markScanned, comps, addComp, refunds, resolveRefund };
+export function readSale<T>(orderId: string): T | null {
+  try {
+    const raw = sessionStorage.getItem(saleKey(orderId));
+    return raw ? (JSON.parse(raw) as T) : null;
+  } catch {
+    return null;
+  }
 }
 
 /* ---------- formatting ---------- */
@@ -401,20 +352,14 @@ export function stamp(iso: string) {
   })}`;
 }
 
-export const ticketCount = (o: OpsOrder) => o.tickets.reduce((n, t) => n + t.qty, 0);
+export const ticketCount = (o: OpsOrder) => o.ticketCount;
 
-export const ticketLabel = (o: OpsOrder) =>
-  o.tickets.map((t) => (t.qty > 1 ? `${t.ticketTypeName} × ${t.qty}` : t.ticketTypeName)).join(", ");
-
-/**
- * One scannable row per ticket unit (an order line with qty 3 = 3 rows). Unit 1 uses the ticket's
- * own code — the one the QR scanner marks — and further units get "<code>#n" keys.
- */
-export function ticketUnits(order: OpsOrder) {
-  return order.tickets.flatMap((t) =>
-    Array.from({ length: Math.max(1, t.qty) }, (_, i) => ({ key: i === 0 ? t.code : `${t.code}#${i + 1}`, ticket: t, order })),
-  );
-}
+/** "VIP × 2, General" — grouped by ticket type. */
+export const ticketLabel = (o: Pick<OpsOrder, "tickets">) => {
+  const by = new Map<string, number>();
+  for (const t of o.tickets) by.set(t.ticketTypeName, (by.get(t.ticketTypeName) ?? 0) + t.qty);
+  return [...by.entries()].map(([name, qty]) => (qty > 1 ? `${name} × ${qty}` : name)).join(", ");
+};
 
 /** Short ticket-type tag for refund cards: "General" → "GA", "VIP" → "VIP", "Early Bird" → "EB". */
 export function ticketTag(name: string) {

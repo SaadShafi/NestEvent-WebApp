@@ -3,19 +3,118 @@
 import Image from "next/image";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { useState } from "react";
-import { AVATARS, formatLongDate, formatTime12 } from "@/lib/data";
+import { useEffect, useMemo, useState } from "react";
+import { api, errorMessage, isApiError, type Dto } from "@/lib/api";
+import { orderFromApi } from "@/lib/api/mappers";
+import { formatLongDate, formatTime12 } from "@/lib/data";
 import { rememberNext } from "@/lib/auth-next";
+import { clearEventAccess, getEventAccess, getTrackingRef, setTrackingRef } from "@/lib/event-access";
+import { ingestEvents } from "@/lib/event-sync";
 import { useNest } from "@/lib/store";
+import type { EventItem, Order } from "@/lib/types";
 import { cn } from "@/lib/utils";
 import { FlowPage } from "@/components/shell/flow-layout";
 import { Button } from "@/components/ui/button";
 import { IconCalendarSolid, IconCheckCircle, IconChevronRight, IconClose, IconDoc, IconPin } from "@/components/ui/icons";
 import { MapView } from "@/components/ui/map-view";
-import { Avatar, AvatarGroup, EmptyState, Rating } from "@/components/ui/primitives";
+import { Avatar, AvatarGroup, EmptyState, Rating, Spinner } from "@/components/ui/primitives";
+import { useToast } from "@/components/ui/toast";
 import { CancelRsvpModal, ConfirmRsvpModal, PasswordGateModal, useEventLocked } from "./_components/guest-modals";
 
 type Panel = "location" | "time" | "info" | null;
+type LoadStatus = "ready" | "locked" | "notfound" | "error";
+
+/** Events whose page view was already recorded in this tab (POST /events/:id/view once per visit). */
+const viewed = new Set<string>();
+const LIVE_ORDER = new Set(["paid", "refund_requested", "partially_refunded", "refund_declined"]);
+
+/** Ticketed / RSVP places are gone: every sellable ticket type is sold out. */
+function isSoldOut(event: EventItem) {
+  const sellable = event.ticketTypes.filter((t) => !t.hidden && t.enabled !== false);
+  return sellable.length > 0 && sellable.every((t) => t.status === "sold_out" || (t.available != null && t.available <= 0));
+}
+
+/** GET /events/:id (with this tab's unlock token), the guest's orders for it, and its attendees. */
+function useEventData(id: string, refCode: string | undefined) {
+  const toast = useToast();
+  const signedIn = useNest((s) => !!s.user);
+  const [tick, setTick] = useState(0);
+  const key = `${id}|${tick}|${signedIn ? 1 : 0}`;
+  const [load, setLoad] = useState<{ key: string; status: LoadStatus; message?: string } | null>(null);
+  const [attendees, setAttendees] = useState<string[]>([]);
+
+  useEffect(() => {
+    let live = true;
+    if (refCode) setTrackingRef(id, refCode);
+    const access = getEventAccess(id);
+    api.events
+      .get(id, access)
+      .then((dto) => {
+        if (!live) return;
+        ingestEvents([dto]);
+        setLoad({ key, status: "ready" });
+        if (!viewed.has(id)) {
+          viewed.add(id);
+          const ref = getTrackingRef(id);
+          api.events.view(id, { source: ref ? "tracking_link" : "direct", ref }).catch(() => viewed.delete(id));
+        }
+      })
+      .catch((e) => {
+        if (!live) return;
+        if (isApiError(e, "EVENT_PASSWORD_REQUIRED") || isApiError(e, "WRONG_EVENT_PASSWORD")) {
+          if (access) clearEventAccess(id);
+          setLoad({ key, status: "locked" });
+        } else if (isApiError(e) && (e.status === 404 || e.status === 403 || e.code === "EVENT_NOT_FOUND")) {
+          setLoad({ key, status: "notfound", message: e.status === 403 ? e.message : undefined });
+        } else {
+          toast(errorMessage(e), "error");
+          setLoad({ key, status: "error" });
+        }
+      });
+    if (signedIn) {
+      // the guest's tickets / RSVP for this event ("Ticket Order", "You're going", Cancel RSVP)
+      api.orders
+        .mine({ scope: "all", limit: 100 })
+        .then((r) => live && useNest.getState().upsertOrders(r.data.map((o) => orderFromApi(o))))
+        .catch(() => {});
+      api.tickets
+        .attendees(id, { limit: 5 })
+        .then((r) => {
+          if (!live) return;
+          const list = r.attendees ?? r.data ?? [];
+          setAttendees(list.map((u) => (u.avatarType === "video" ? u.avatarPoster ?? u.avatar : u.avatar)).filter((a): a is string => !!a));
+        })
+        .catch(() => {});
+    }
+    return () => {
+      live = false;
+    };
+  }, [id, key, refCode, signedIn, toast]);
+
+  return {
+    status: load && load.key === key ? load.status : "loading",
+    message: load?.message,
+    attendees,
+    reload: () => setTick((t) => t + 1),
+  };
+}
+
+/** Waitlist entry for a sold-out event (GET /events/:id/waitlist/me; null when not on it). */
+function useWaitlist(eventId: string, enabled: boolean) {
+  const [entry, setEntry] = useState<Dto.WaitlistEntryDto | null>(null);
+  useEffect(() => {
+    if (!enabled) return;
+    let live = true;
+    api.waitlist
+      .me(eventId)
+      .then((e) => live && setEntry(e.status === "waiting" || e.status === "offered" ? e : null))
+      .catch(() => live && setEntry(null));
+    return () => {
+      live = false;
+    };
+  }, [eventId, enabled]);
+  return [enabled ? entry : null, setEntry] as const;
+}
 
 function shortCountry(c?: string) {
   if (!c) return "";
@@ -24,24 +123,73 @@ function shortCountry(c?: string) {
   return c;
 }
 
-export function EventDetails({ id }: { id: string }) {
+export function EventDetails({ id, refCode }: { id: string; refCode?: string }) {
+  const toast = useToast();
   const event = useNest((s) => s.events.find((e) => e.id === id));
+  const orders = useNest((s) => s.orders);
   // Guests who already bought tickets get "Ticket Order" instead of Buy (Figma: My Tickets → Event Details).
-  const order = useNest((s) => s.orders.find((o) => o.eventId === id));
+  const order = useMemo(
+    () => orders.find((o) => o.eventId === id && o.source !== "rsvp" && (!o.status || LIVE_ORDER.has(o.status))),
+    [orders, id],
+  );
+  const rsvp: Order | undefined = useMemo(() => orders.find((o) => o.eventId === id && o.source === "rsvp" && o.status === "paid"), [orders, id]);
   const [more, setMore] = useState(false);
   const [panel, setPanel] = useState<Panel>(null);
   const [mapOpen, setMapOpen] = useState(true);
-  const rsvp = useNest((s) => s.rsvps.find((r) => r.eventId === id));
   const [rsvpOpen, setRsvpOpen] = useState(false);
   const [cancelOpen, setCancelOpen] = useState(false);
   const locked = useEventLocked(event);
   const signedIn = useNest((s) => !!s.user);
   const router = useRouter();
+  const { status, message, attendees, reload } = useEventData(id, refCode);
+  const soldOut = !!event && isSoldOut(event);
+  const [waitEntry, setWaitEntry] = useWaitlist(id, signedIn && soldOut && !order && !rsvp);
+  const [waitBusy, setWaitBusy] = useState(false);
 
-  if (!event) {
+  const waitlistAction = async (action: "join" | "leave" | "decline") => {
+    setWaitBusy(true);
+    try {
+      if (action === "join") {
+        setWaitEntry(await api.waitlist.join(id));
+        toast("You're on the waitlist. We'll let you know when a place opens up.", "success");
+      } else {
+        await (action === "leave" ? api.waitlist.leave(id) : api.waitlist.decline(id));
+        setWaitEntry(null);
+        toast(action === "leave" ? "You left the waitlist" : "Offer declined", "success");
+      }
+    } catch (e) {
+      if (isApiError(e, "ALREADY_ON_WAITLIST")) setWaitEntry(await api.waitlist.me(id).catch(() => null));
+      else if (isApiError(e, "NOT_ON_WAITLIST")) setWaitEntry(null);
+      else toast(errorMessage(e), "error");
+    } finally {
+      setWaitBusy(false);
+    }
+  };
+
+  if (status === "locked" && !event) {
+    // password-protected event the API won't describe until it is unlocked
+    return (
+      <FlowPage title="Event Details" width="xl" requireAuth={false}>
+        <PasswordGateModal eventId={id} onUnlocked={reload} />
+        <div className="h-[280px] w-full rounded-[28px] bg-surface-2 blur-md" aria-hidden />
+      </FlowPage>
+    );
+  }
+
+  if (!event || status === "notfound") {
     return (
       <FlowPage title="Event Details" backHref="/dashboard" width="md" requireAuth={false}>
-        <EmptyState title="Event not found" sub="This event may have been removed or the link is wrong." action={<Button href="/dashboard">Back to Dashboard</Button>} />
+        {status === "loading" ? (
+          <div className="grid place-items-center py-24">
+            <Spinner />
+          </div>
+        ) : (
+          <EmptyState
+            title="Event not found"
+            sub={message ?? "This event may have been removed or the link is wrong."}
+            action={<Button href="/dashboard">Back to Dashboard</Button>}
+          />
+        )}
       </FlowPage>
     );
   }
@@ -53,10 +201,10 @@ export function EventDetails({ id }: { id: string }) {
 
   return (
     <FlowPage title="Event Details" width="xl" requireAuth={false}>
-      {locked && <PasswordGateModal event={event} />}
+      {(locked || status === "locked") && <PasswordGateModal eventId={event.id} onUnlocked={reload} />}
       <ConfirmRsvpModal event={event} open={rsvpOpen} onClose={() => setRsvpOpen(false)} />
-      <CancelRsvpModal event={event} open={cancelOpen} onClose={() => setCancelOpen(false)} />
-      <div className={cn("flex flex-col gap-10", locked && "pointer-events-none select-none blur-md")} aria-hidden={locked || undefined}>
+      <CancelRsvpModal order={rsvp} open={cancelOpen} onClose={() => setCancelOpen(false)} />
+      <div className={cn("flex flex-col gap-10", (locked || status === "locked") && "pointer-events-none select-none blur-md")} aria-hidden={locked || status === "locked" || undefined}>
         {/* Hero */}
         <div className="relative h-[280px] w-full overflow-hidden rounded-[28px] bg-surface-2">
           <Image src={event.cover} alt="" fill sizes="1200px" className="scale-110 object-cover blur-2xl" aria-hidden />
@@ -167,6 +315,33 @@ export function EventDetails({ id }: { id: string }) {
                   >
                     {event.attendance === "rsvp" ? "Sign in to RSVP" : "Sign in to Buy"}
                   </Button>
+                ) : soldOut && waitEntry?.status === "offered" ? (
+                  // a place opened up for this guest: buy / RSVP within the offer window, or decline it
+                  <div className="flex flex-wrap items-center gap-3">
+                    {event.attendance === "rsvp" ? (
+                      <Button size="lg" className="min-w-[200px]" onClick={() => setRsvpOpen(true)}>
+                        RSVP
+                      </Button>
+                    ) : (
+                      <Button href={`/events/${event.id}/checkout`} size="lg" className="min-w-[200px]">
+                        Buy Ticket
+                      </Button>
+                    )}
+                    <Button variant="outline" size="lg" loading={waitBusy} onClick={() => waitlistAction("decline")}>
+                      Decline Offer
+                    </Button>
+                  </div>
+                ) : soldOut && waitEntry ? (
+                  <div className="flex flex-col gap-1.5">
+                    <Button variant="outline" size="lg" className="min-w-[200px]" loading={waitBusy} onClick={() => waitlistAction("leave")}>
+                      Leave Waitlist
+                    </Button>
+                    <span className="text-center text-[13px] text-dim">You&apos;re #{waitEntry.position} on the waitlist</span>
+                  </div>
+                ) : soldOut ? (
+                  <Button size="lg" className="min-w-[200px]" loading={waitBusy} onClick={() => waitlistAction("join")}>
+                    Join Waitlist
+                  </Button>
                 ) : event.attendance === "rsvp" ? (
                   <Button size="lg" className="min-w-[200px]" onClick={() => setRsvpOpen(true)}>
                     RSVP
@@ -185,7 +360,7 @@ export function EventDetails({ id }: { id: string }) {
             <div className="flex flex-col gap-3">
               <h2 className="text-[20px] font-semibold text-text">Attendees</h2>
               <div className="flex items-center gap-4">
-                <AvatarGroup srcs={AVATARS} size={36} />
+                <AvatarGroup srcs={attendees} size={36} />
                 <span className="text-[16px] text-muted">{event.guests}+ Guestlist</span>
               </div>
             </div>

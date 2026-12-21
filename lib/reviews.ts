@@ -1,37 +1,41 @@
 "use client";
 
-import { useMemo } from "react";
-import { useNest } from "./store";
+import { useEffect, useState } from "react";
+import { api } from "./api";
+import { reviewFromApi } from "./api/mappers";
 import type { Review } from "./types";
 
-const LOREM =
-  "Lorem ipsum dolor sit amet consectetur. Dictumst mattis diam laoreet ultrices quam. Lacus erat eget magna facilisis est habitasse. Dictumst mattis diam laoreet ultrices quam. Lacus erat eget magna facilisis est habitasse.";
-
-const DAY = 86_400_000;
-
-/** Demo reviews every organization starts with (Figma: Rating & Reviews). */
-function seedReviews(organizationId: string): Review[] {
-  return [5, 4, 5, 5, 4, 5].map((rating, i) => ({
-    id: `${organizationId}-seed-${i}`,
-    eventId: "",
-    organizationId,
-    authorName: "Anonymous User",
-    anonymous: true,
-    rating,
-    text: LOREM,
-    createdAt: new Date(Date.now() - (2 + i * 3) * DAY).toISOString(),
-  }));
+interface OrgReviews {
+  key: string;
+  reviews: Review[];
+  average: number;
+  count: number;
 }
 
-/** Guest-written reviews first, then the seeded ones. */
+/**
+ * An organization's reviews (GET /organizations/:id/reviews, newest first) and its rating summary
+ * (GET /organizations/:id/reviews/summary). `loading` is true until both answered.
+ */
 export function useOrgReviews(organizationId: string | undefined) {
-  const mine = useNest((s) => s.reviews);
-  return useMemo(() => {
-    if (!organizationId) return { reviews: [] as Review[], average: 0 };
-    const reviews = [...mine.filter((r) => r.organizationId === organizationId), ...seedReviews(organizationId)];
-    const average = reviews.reduce((a, r) => a + r.rating, 0) / reviews.length;
-    return { reviews, average: Math.round(average * 10) / 10 };
-  }, [mine, organizationId]);
+  const [res, setRes] = useState<OrgReviews | null>(null);
+  useEffect(() => {
+    if (!organizationId) return;
+    let live = true;
+    Promise.all([
+      api.reviews.ofOrganization(organizationId, { limit: 100 }).catch(() => ({ data: [] })),
+      api.reviews.orgSummary(organizationId).catch(() => null),
+    ]).then(([list, summary]) => {
+      if (!live) return;
+      const reviews = list.data.map(reviewFromApi);
+      const avg = summary?.avg ?? (reviews.length ? reviews.reduce((n, r) => n + r.rating, 0) / reviews.length : 0);
+      setRes({ key: organizationId, reviews, average: Math.round(avg * 10) / 10, count: summary?.count ?? reviews.length });
+    });
+    return () => {
+      live = false;
+    };
+  }, [organizationId]);
+  const hit = res && res.key === organizationId ? res : null;
+  return { reviews: hit?.reviews ?? [], average: hit?.average ?? 0, count: hit?.count ?? 0, loading: !!organizationId && !hit };
 }
 
 /** Rating buckets shown as cards on Rating & Reviews (Figma repeats "Acceptable" — 3★ is "Average" here). */

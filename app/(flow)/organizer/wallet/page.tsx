@@ -1,22 +1,28 @@
 "use client";
 
 import Link from "next/link";
-import { useMemo, useState } from "react";
+import { Suspense, useMemo, useState } from "react";
+import { fromCents } from "@/lib/api";
 import { money } from "@/lib/data";
-import { maskAccount, useWallet } from "@/lib/wallet-store";
+import { useActiveOrg, useOrgWallet, walletEventId } from "@/lib/wallet-store";
 import { FlowPage } from "@/components/shell/flow-layout";
 import { Button } from "@/components/ui/button";
 import { PillTabs } from "@/components/ui/form";
 import { IconChevronRight } from "@/components/ui/icons";
 import { DisplayTitle, EmptyState } from "@/components/ui/primitives";
 import {
+  CancelWithdrawalButton,
   IconBank,
   IconReceipt,
   IconWallet,
   TX_TABS,
   TransactionRow,
+  WalletLoading,
   WalletReady,
+  WithdrawBlockers,
   WithdrawModal,
+  payoutStatusText,
+  useStripeReturn,
   type TxTab,
 } from "./_components/wallet-ui";
 
@@ -28,7 +34,9 @@ export default function WalletPage() {
       <div className="flex flex-col gap-7">
         <DisplayTitle>My Wallet</DisplayTitle>
         <WalletReady>
-          <Wallet />
+          <Suspense fallback={<WalletLoading />}>
+            <Wallet />
+          </Suspense>
         </WalletReady>
       </div>
     </FlowPage>
@@ -36,15 +44,28 @@ export default function WalletPage() {
 }
 
 function Wallet() {
-  const balance = useWallet((s) => s.balance);
-  const transactions = useWallet((s) => s.transactions);
-  const bankAccounts = useWallet((s) => s.bankAccounts);
+  const { orgId, isOwner } = useActiveOrg();
+  const { wallet, rows: all, loading, error, reload } = useOrgWallet(orgId);
   const [tab, setTab] = useState<TxTab>("completed");
   const [withdrawOpen, setWithdrawOpen] = useState(false);
+  useStripeReturn(orgId, reload);
 
-  const rows = useMemo(() => transactions.filter((t) => t.status === tab).slice(0, PREVIEW_COUNT), [transactions, tab]);
-  const pendingCount = useMemo(() => transactions.filter((t) => t.status === "pending").length, [transactions]);
-  const defaultBank = bankAccounts.find((b) => b.isDefault);
+  const rows = useMemo(() => all.filter((t) => t.status === tab).slice(0, PREVIEW_COUNT), [all, tab]);
+  const pendingCount = useMemo(() => all.filter((t) => t.status === "pending").length, [all]);
+
+  if (loading && !wallet) return <WalletLoading />;
+  if (!wallet) {
+    return <EmptyState title="Couldn't load your wallet" sub={error ?? undefined} action={<Button onClick={reload}>Try again</Button>} />;
+  }
+
+  const balances = [
+    { label: "Withdrawable", value: wallet.withdrawable },
+    { label: "Pending", value: wallet.pendingEarnings },
+    { label: "On hold", value: wallet.held },
+    { label: "Reserved", value: wallet.reserved },
+    { label: "Owed to Nest", value: wallet.owed },
+    { label: "Marketing balance", value: wallet.marketing },
+  ];
 
   return (
     <>
@@ -64,28 +85,40 @@ function Wallet() {
               <span className="text-sm text-muted">Account balance</span>
             </div>
             <p className="mt-3 break-words font-display text-[40px] font-extrabold leading-none tracking-tight text-text sm:text-[52px]">
-              {money(balance)}
+              {money(fromCents(wallet.available))}
             </p>
           </div>
           <div className="grid grid-cols-2 gap-3 md:w-[320px] md:shrink-0">
-            <Button variant="white" block onClick={() => setWithdrawOpen(true)}>
+            <Button variant="white" block onClick={() => setWithdrawOpen(true)} disabled={!wallet.withdrawal.canWithdraw}>
               Withdraw
             </Button>
-            <Button variant="primary" block href="/organizer/wallet/select-card" className="w-full">
-              Deposit
-            </Button>
+            {isOwner ? (
+              <Button variant="primary" block href="/organizer/wallet/select-card" className="w-full">
+                Deposit
+              </Button>
+            ) : (
+              <Button variant="primary" block disabled>
+                Deposit
+              </Button>
+            )}
           </div>
         </div>
+        <WithdrawBlockers wallet={wallet} className="relative mt-4 md:text-right" />
+      </div>
+
+      {/* Balance breakdown */}
+      <div className="grid grid-cols-2 gap-3 sm:grid-cols-3">
+        {balances.map((b) => (
+          <div key={b.label} className="flex flex-col gap-1 rounded-[20px] bg-surface-2 px-4 py-3">
+            <span className="text-xs text-muted">{b.label}</span>
+            <span className="truncate text-[18px] font-semibold text-text">{money(fromCents(b.value))}</span>
+          </div>
+        ))}
       </div>
 
       {/* Shortcuts */}
       <div className="grid gap-3 sm:grid-cols-2">
-        <Shortcut
-          href="/organizer/wallet/bank-accounts"
-          icon={<IconBank size={20} />}
-          title="Bank Accounts"
-          sub={defaultBank ? `${defaultBank.bankName ?? defaultBank.holder} · ${maskAccount(defaultBank.number)}` : "Add a payout account"}
-        />
+        <Shortcut href="/organizer/wallet/bank-accounts" icon={<IconBank size={20} />} title="Bank Accounts" sub={payoutStatusText(wallet)} />
         <Shortcut
           href="/organizer/wallet/transactions"
           icon={<IconReceipt size={20} />}
@@ -93,6 +126,34 @@ function Wallet() {
           sub={pendingCount ? `${pendingCount} pending` : "All caught up"}
         />
       </div>
+
+      {/* Per-event earnings */}
+      {wallet.events.length > 0 && (
+        <div className="flex flex-col gap-3">
+          <h2 className="text-lg font-semibold text-text">Earnings by event</h2>
+          <div className="flex flex-col gap-2">
+            {wallet.events.map((e, i) => (
+              <div key={walletEventId(e) ?? i} className="flex items-center gap-3 rounded-[20px] bg-surface-2 px-4 py-3">
+                <div className="min-w-0 flex-1">
+                  <p className="truncate text-[15px] font-semibold text-text">{e.eventTitle ?? "Event"}</p>
+                  <p className="truncate text-xs text-dim">
+                    {e.held
+                      ? "On hold"
+                      : e.pending > 0 && e.maturesAt
+                        ? `Available ${new Date(e.maturesAt).toLocaleDateString("en-US", { month: "short", day: "numeric", year: "numeric" })}`
+                        : "Matured"}
+                    {e.reserved > 0 ? ` · ${money(fromCents(e.reserved))} reserved` : ""}
+                  </p>
+                </div>
+                <div className="shrink-0 text-right">
+                  <p className="text-[15px] font-semibold text-text">{money(fromCents(e.available))}</p>
+                  {e.pending > 0 && <p className="text-[11px] text-dim">+{money(fromCents(e.pending))} pending</p>}
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
 
       {/* History preview */}
       <div className="flex flex-col gap-4">
@@ -111,13 +172,17 @@ function Wallet() {
         ) : (
           <div className="flex flex-col">
             {rows.map((t) => (
-              <TransactionRow key={t.id} tx={t} />
+              <TransactionRow
+                key={t.id}
+                tx={t}
+                action={isOwner && t.withdrawalId ? <CancelWithdrawalButton id={t.withdrawalId} onDone={reload} /> : undefined}
+              />
             ))}
           </div>
         )}
       </div>
 
-      <WithdrawModal open={withdrawOpen} onClose={() => setWithdrawOpen(false)} />
+      {orgId && <WithdrawModal open={withdrawOpen} onClose={() => setWithdrawOpen(false)} orgId={orgId} wallet={wallet} onDone={reload} />}
     </>
   );
 }

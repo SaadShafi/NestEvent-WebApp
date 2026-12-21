@@ -1,216 +1,222 @@
 "use client";
 
-import { create } from "zustand";
-import { persist, createJSONStorage } from "zustand/middleware";
-import { AVATARS } from "./data";
-import { uid } from "./utils";
+/**
+ * Organizer wallet helpers on top of the Nest API (GET /organizations/:orgId/wallet, ledger, withdrawals, deposits).
+ * Balances and history live on the server; nothing here is persisted locally.
+ */
+import { useCallback, useEffect, useState } from "react";
+import { api, fromCents } from "./api";
+import type { DepositDto, WalletDto, WalletTransactionDto, WithdrawalDto } from "./api/types";
+import { useNest } from "./store";
 
 /* ------------------------------------------------------------------ */
-/* Types (mirrors the mobile app's BankAccount / Transaction / PaymentMethod) */
+/* Types used by the wallet screens */
 /* ------------------------------------------------------------------ */
-
-export interface BankAccount {
-  id: string;
-  holder: string;
-  number: string;
-  bankName?: string;
-  routing?: string;
-  /** "Checking" / "Savings" (Settings → Bank Accounts form). */
-  accountType?: string;
-  isDefault: boolean;
-}
 
 export type TransactionStatus = "completed" | "pending";
 
 export interface WalletTransaction {
   id: string;
   name: string;
-  avatar: string;
+  avatar?: string;
   role: string;
-  /** Signed: positive = money in, negative = money out. */
+  /** Signed dollars: positive = money in, negative = money out. */
   amount: number;
   at: string;
   status: TransactionStatus;
+  /** Not money that moved (rejected / failed requests): shown greyed out. */
+  muted?: boolean;
+  /** Pending withdrawal the owner may still cancel. */
+  withdrawalId?: string;
 }
 
 export type CardBrand = "mastercard" | "visa" | "paypal" | "stripe" | "applepay" | "googlepay";
 
-export interface PaymentCard {
-  id: string;
-  brand: CardBrand;
-  label: string;
-  last4?: string;
-  fee?: string;
+/* ------------------------------------------------------------------ */
+/* Active organization */
+/* ------------------------------------------------------------------ */
+
+/** The organization the host is working in, and their role in it. */
+export function useActiveOrg() {
+  const hydrated = useNest((s) => s.hydrated);
+  const orgId = useNest((s) => s.activeOrgId);
+  const role = useNest((s) => s.myOrgs.find((o) => o.id === s.activeOrgId)?.role ?? null);
+  return { hydrated, orgId, role, isOwner: role === "owner" };
 }
 
 /* ------------------------------------------------------------------ */
-/* Seed data (from the mobile mock: BANK_ACCOUNTS, TRANSACTIONS, PAYMENT_METHODS) */
+/* Labels */
 /* ------------------------------------------------------------------ */
 
-const SEED_BALANCE = 24554.96;
-
-const SEED_BANKS: BankAccount[] = [
-  { id: "ba1", holder: "Martin Press", number: "MW05015154889189199110", bankName: "Chase Bank", routing: "CHASUS33", isDefault: true },
-];
-
-const SEED_CARDS: PaymentCard[] = [
-  { id: "pm_card", brand: "mastercard", label: "Debit/Credit Card", last4: "1121" },
-  { id: "pm_paypal", brand: "paypal", label: "PayPal", fee: "No Fee" },
-  { id: "pm_stripe", brand: "stripe", label: "Stripe", fee: "No Fee" },
-  { id: "pm_apple", brand: "applepay", label: "Apple Pay", fee: "No Fee" },
-  { id: "pm_google", brand: "googlepay", label: "Google Pay", fee: "No Fee" },
-  { id: "pm_mc", brand: "mastercard", label: "Mastercard", fee: "Charge %10" },
-];
-
-/** ISO timestamp `daysAgo` days back at hour:minute (local time). */
-const at = (daysAgo: number, hour: number, minute: number) => {
-  const d = new Date();
-  d.setDate(d.getDate() - daysAgo);
-  d.setHours(hour, minute, 0, 0);
-  return d.toISOString();
+/** Why Withdraw is disabled (wallet.withdrawal.reasons, in display order). */
+export const WITHDRAW_REASON_TEXT: Record<string, string> = {
+  NOT_OWNER: "Only the organization owner can withdraw.",
+  ORGANIZATION_SUSPENDED: "This organization is suspended.",
+  PAYOUT_ACCOUNT_NOT_READY: "Connect your payout account to withdraw.",
+  OUTSTANDING_BALANCE: "You owe Nest a balance; it is recovered from new earnings before you can withdraw.",
+  NOTHING_AVAILABLE: "Nothing is available to withdraw yet. Earnings become available 72 hours after an event ends.",
+  BELOW_MINIMUM: "Your available balance is below the minimum withdrawal.",
 };
 
-const tx = (
-  id: string,
-  name: string,
-  img: number,
-  role: string,
-  amount: number,
-  status: TransactionStatus,
-  when: string,
-): WalletTransaction => ({ id, name, avatar: AVATARS[img % AVATARS.length], role, amount, at: when, status });
+export const withdrawReasons = (w?: WalletDto | null) => (w?.withdrawal.reasons ?? []).map((r) => WITHDRAW_REASON_TEXT[r] ?? r);
 
-const seedTransactions = (): WalletTransaction[] => [
-  tx("t1", "Alfredo Kenter", 0, "Promoter", 5125, "completed", at(0, 1, 24)),
-  tx("t2", "Anika Vaccaro", 1, "Manager", -5125, "completed", at(0, 1, 20)),
-  tx("t3", "Chance Dokidis", 2, "Manager", 5125, "completed", at(0, 1, 12)),
-  tx("t4", "Jordyn Bator", 3, "Promoter", -5125, "completed", at(0, 0, 58)),
-  tx("t5", "Wilson Korsgaard", 4, "Promoter", -5125, "completed", at(0, 0, 41)),
-  tx("t6", "Cheyenne Bergson", 0, "Promoter", 5125, "completed", at(1, 21, 10)),
-  tx("t7", "Alfredo Kenter", 1, "Manager", 5125, "completed", at(1, 18, 5)),
-  tx("t8", "Anika Vaccaro", 2, "Manager", -5125, "completed", at(2, 14, 30)),
-  tx("t9", "Chance Dokidis", 3, "Rental", 5125, "completed", at(3, 9, 15)),
-  tx("t10", "Alfredo Kenter", 4, "Promoter", 5125, "pending", at(0, 1, 24)),
-  tx("t11", "Anika Vaccaro", 0, "Manager", -5125, "pending", at(0, 1, 5)),
-  tx("t12", "Jordyn Bator", 1, "Promoter", -5125, "pending", at(1, 22, 40)),
-];
-
-/* ------------------------------------------------------------------ */
-/* Store */
-/* ------------------------------------------------------------------ */
-
-export interface WalletState {
-  hydrated: boolean;
-  balance: number;
-  bankAccounts: BankAccount[];
-  cards: PaymentCard[];
-  transactions: WalletTransaction[];
-
-  setHydrated: () => void;
-  addBankAccount: (a: Omit<BankAccount, "id" | "isDefault">, isDefault?: boolean) => BankAccount;
-  removeBankAccount: (id: string) => void;
-  setDefaultBank: (id: string) => void;
-  /** Deducts from the balance immediately and records a pending bank transfer. */
-  withdraw: (amount: number, bankId: string) => void;
-  /** Credits the balance and records a completed deposit. */
-  deposit: (amount: number, cardId: string) => void;
-  reset: () => void;
+let labelsLoad: Promise<Record<string, string>> | null = null;
+/** GET /meta/contract → labels.walletTransactionTypes (loaded once per session). */
+export function loadWalletTxLabels() {
+  if (!labelsLoad) {
+    labelsLoad = api.meta
+      .contract()
+      .then((c) => c.labels?.walletTransactionTypes ?? {})
+      .catch(() => {
+        labelsLoad = null;
+        return {};
+      });
+  }
+  return labelsLoad;
 }
 
-const round2 = (n: number) => Math.round(n * 100) / 100;
+const humanize = (s: string) => s.replace(/[._]/g, " ").replace(/^\w/, (c) => c.toUpperCase());
 
-const initial = () => ({
-  balance: SEED_BALANCE,
-  bankAccounts: SEED_BANKS,
-  cards: SEED_CARDS,
-  transactions: seedTransactions(),
-});
+const WITHDRAWAL_STATUS: Record<WithdrawalDto["status"], string> = {
+  pending: "Waiting for approval",
+  on_hold: "On hold",
+  processing: "Processing",
+  transferred: "Sent to bank",
+  paid: "Paid",
+  rejected: "Rejected",
+  cancelled: "Cancelled",
+  failed: "Failed",
+};
 
-export const useWallet = create<WalletState>()(
-  persist(
-    (set, get) => ({
-      hydrated: false,
-      ...initial(),
+const DEPOSIT_STATUS: Record<DepositDto["status"], string> = {
+  payment_pending: "Waiting for card payment",
+  pending_review: "Waiting for Nest Finance review",
+  approved: "Approved",
+  rejected: "Rejected",
+  refund_pending: "Refund pending",
+  refunded: "Refunded",
+  refund_failed: "Refund failed",
+  payment_failed: "Payment failed",
+};
 
-      setHydrated: () => set({ hydrated: true }),
+/* ------------------------------------------------------------------ */
+/* DTO → row */
+/* ------------------------------------------------------------------ */
 
-      addBankAccount: (a, isDefault) => {
-        const makeDefault = isDefault ?? get().bankAccounts.length === 0;
-        const account: BankAccount = { ...a, id: uid("ba"), isDefault: makeDefault };
-        set((s) => ({
-          bankAccounts: [...s.bankAccounts.map((b) => (makeDefault ? { ...b, isDefault: false } : b)), account],
-        }));
-        return account;
-      },
+const eventIdOf = (e: WalletDto["events"][number]) => (typeof e.eventId === "string" ? e.eventId : e.eventId?.id);
 
-      removeBankAccount: (id) =>
-        set((s) => {
-          const rest = s.bankAccounts.filter((b) => b.id !== id);
-          if (rest.length && !rest.some((b) => b.isDefault)) rest[0] = { ...rest[0], isDefault: true };
-          return { bankAccounts: rest };
-        }),
+/** Event id → title from the wallet's per-event rows. */
+export const eventTitles = (w?: WalletDto | null) =>
+  Object.fromEntries((w?.events ?? []).flatMap((e) => (eventIdOf(e) ? [[eventIdOf(e)!, e.eventTitle ?? "Event"]] : [])));
 
-      setDefaultBank: (id) => set((s) => ({ bankAccounts: s.bankAccounts.map((b) => ({ ...b, isDefault: b.id === id })) })),
+export const walletEventId = eventIdOf;
 
-      withdraw: (amount, bankId) =>
-        set((s) => {
-          const bank = s.bankAccounts.find((b) => b.id === bankId);
-          const value = round2(amount);
-          return {
-            balance: round2(s.balance - value),
-            transactions: [
-              {
-                id: uid("t"),
-                name: "Withdrawal",
-                avatar: "",
-                role: bank ? `Bank transfer · ${maskAccount(bank.number)}` : "Bank transfer",
-                amount: -value,
-                at: new Date().toISOString(),
-                status: "pending",
-              },
-              ...s.transactions,
-            ],
-          };
-        }),
+export function txFromApi(t: WalletTransactionDto, labels: Record<string, string>, titles: Record<string, string> = {}): WalletTransaction {
+  const eventId = t.eventId ?? t.lines.find((l) => l.eventId)?.eventId;
+  return {
+    id: t.id,
+    name: labels[t.type] ?? humanize(t.type),
+    role: (eventId && titles[eventId]) || (t.type.startsWith("marketing") || t.type.startsWith("deposit") ? "Marketing balance" : "Wallet"),
+    amount: fromCents(t.amount),
+    at: t.createdAt,
+    status: "completed",
+  };
+}
 
-      deposit: (amount, cardId) =>
-        set((s) => {
-          const card = s.cards.find((c) => c.id === cardId);
-          const value = round2(amount);
-          return {
-            balance: round2(s.balance + value),
-            transactions: [
-              {
-                id: uid("t"),
-                name: "Deposit",
-                avatar: "",
-                role: card ? `Wallet · ${card.label}` : "Wallet",
-                amount: value,
-                at: new Date().toISOString(),
-                status: "completed",
-              },
-              ...s.transactions,
-            ],
-          };
-        }),
+export function withdrawalRow(w: WithdrawalDto): WalletTransaction {
+  const open = w.status === "pending" || w.status === "on_hold" || w.status === "processing";
+  const reason = w.holdReason || w.rejectReason || w.failureReason;
+  return {
+    id: `wd-${w.id}`,
+    name: "Withdrawal",
+    role: `Bank transfer · ${WITHDRAWAL_STATUS[w.status] ?? w.status}${reason ? ` · ${reason}` : ""}`,
+    amount: -fromCents(w.amount),
+    at: w.createdAt,
+    status: open ? "pending" : "completed",
+    muted: !open,
+    withdrawalId: w.status === "pending" ? w.id : undefined,
+  };
+}
 
-      reset: () => set(initial()),
-    }),
-    {
-      name: "nest-wallet",
-      storage: createJSONStorage(() => localStorage),
-      partialize: (s) => ({
-        balance: s.balance,
-        bankAccounts: s.bankAccounts,
-        cards: s.cards,
-        transactions: s.transactions,
-      }),
-      onRehydrateStorage: () => (state) => {
-        state?.setHydrated();
-      },
-    },
-  ),
-);
+export function depositRow(d: DepositDto): WalletTransaction {
+  const open = d.status === "payment_pending" || d.status === "pending_review";
+  return {
+    id: `dp-${d.id}`,
+    name: "Marketing deposit",
+    role: `Card · ${DEPOSIT_STATUS[d.status] ?? d.status}${d.rejectReason ? ` · ${d.rejectReason}` : ""}`,
+    amount: fromCents(d.amount),
+    at: d.createdAt,
+    status: open ? "pending" : "completed",
+    muted: !open,
+  };
+}
+
+/* ------------------------------------------------------------------ */
+/* Data hook */
+/* ------------------------------------------------------------------ */
+
+export interface OrgWalletData {
+  wallet: WalletDto | null;
+  /** Ledger entries + open withdrawal/deposit requests + requests that never moved money, newest first. */
+  rows: WalletTransaction[];
+  loading: boolean;
+  error: string | null;
+  reload: () => void;
+}
+
+/**
+ * Loads the wallet, ledger, withdrawals and deposits of an organization.
+ * Approved deposits and paid / restored withdrawals already appear in the ledger, so only open
+ * requests (pending tab) and rejected / failed ones (never in the ledger) are added from their lists.
+ */
+export function useOrgWallet(orgId: string | null, opts: { limit?: number } = {}): OrgWalletData {
+  const limit = opts.limit ?? 100;
+  const [wallet, setWallet] = useState<WalletDto | null>(null);
+  const [rows, setRows] = useState<WalletTransaction[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+  const [tick, setTick] = useState(0);
+  const reload = useCallback(() => setTick((n) => n + 1), []);
+
+  useEffect(() => {
+    if (!orgId) return;
+    let cancelled = false;
+    (async () => {
+      setLoading(true);
+      try {
+        const [w, labels, ledger, wds, dps] = await Promise.all([
+          api.wallet.get(orgId),
+          loadWalletTxLabels(),
+          api.wallet.transactions(orgId, { limit }).catch(() => ({ data: [] as WalletTransactionDto[] })),
+          api.withdrawals.list(orgId, { limit: 100 }).catch(() => ({ data: [] as WithdrawalDto[] })),
+          api.deposits.list(orgId, { limit: 100 }).catch(() => ({ data: [] as DepositDto[] })),
+        ]);
+        if (cancelled) return;
+        const titles = eventTitles(w);
+        // deposits that were never credited to the marketing balance (so not in the ledger)
+        const neverMoved = new Set(["rejected", "payment_failed"]);
+        const list = [
+          ...ledger.data.map((t) => txFromApi(t, labels, titles)),
+          // reserve / restore / transfer of every withdrawal are ledger entries; open requests also get a row in Pending
+          ...wds.data.filter((x) => x.status === "pending" || x.status === "on_hold" || x.status === "processing").map(withdrawalRow),
+          ...dps.data.filter((x) => x.status === "payment_pending" || x.status === "pending_review" || neverMoved.has(x.status)).map(depositRow),
+        ].sort((a, b) => b.at.localeCompare(a.at));
+        setWallet(w);
+        setRows(list);
+        setError(null);
+      } catch (e) {
+        if (!cancelled) setError(e instanceof Error ? e.message : "Couldn't load your wallet");
+      } finally {
+        if (!cancelled) setLoading(false);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [orgId, limit, tick]);
+
+  return { wallet, rows, loading: loading && !!orgId, error, reload };
+}
 
 /* ------------------------------------------------------------------ */
 /* Helpers (ported from features/organizer/wallet/utils.ts + organizer/utils.ts) */

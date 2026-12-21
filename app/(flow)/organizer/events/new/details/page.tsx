@@ -1,11 +1,11 @@
 "use client";
 
 import { useRouter } from "next/navigation";
-import { useRef, useState } from "react";
-import { EVENT_CATEGORIES } from "@/lib/data";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { loadMyOrganizations, loadTaxonomy } from "@/lib/api/session";
 import { useNest, type DraftEvent } from "@/lib/store";
 import type { LocationValue } from "@/lib/types";
-import { cn, uploadFiles } from "@/lib/utils";
+import { cn } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
 import { Field, Input, Select, Textarea } from "@/components/ui/form";
 import { FlowPage } from "@/components/shell/flow-layout";
@@ -15,13 +15,42 @@ import { MediaThumb, UploadZone } from "@/components/ui/uploader";
 import { useToast } from "@/components/ui/toast";
 import { IconCalendar, IconCheckCircle, IconClock, IconGrid, IconImage } from "@/components/ui/icons";
 import { useDraft, WIZARD } from "../_lib/use-draft";
+import { isEditingLive, saveDraft, uploadEventMedia, wizardErrorMessage } from "../_lib/sync";
 
 export default function CreateEventDetailsPage() {
+  const router = useRouter();
+  const toast = useToast();
   const { draft, patch, ready } = useDraft();
-  const isEdit = !!draft?.id.startsWith("ev-");
+  const isEdit = isEditingLive(draft);
+  const [orgsReady, setOrgsReady] = useState(false);
+
+  // Organizations come from GET /organizations/me; door managers can't create or edit events.
+  useEffect(() => {
+    let alive = true;
+    void loadTaxonomy("event_category");
+    loadMyOrganizations().then(() => {
+      if (!alive) return;
+      const mine = useNest.getState().myOrgs;
+      if (!mine.length) {
+        toast("Create an organization first to host events", "info");
+        router.replace("/organizer/organization/new");
+        return;
+      }
+      if (!mine.some((o) => o.role === "owner" || o.role === "event_manager")) {
+        toast("Door managers can scan tickets and see the guest list only", "info");
+        router.replace("/organizer/events");
+        return;
+      }
+      setOrgsReady(true);
+    });
+    return () => {
+      alive = false;
+    };
+  }, [router, toast]);
+
   return (
     <FlowPage title="Back" backHref={isEdit ? `/organizer/events/${draft?.id}` : "/organizer/events"} width="xl">
-      {ready && draft ? <DetailsForm draft={draft} patch={patch} /> : <p className="text-dim">Loading…</p>}
+      {ready && draft && orgsReady ? <DetailsForm draft={draft} patch={patch} /> : <Spinner />}
     </FlowPage>
   );
 }
@@ -29,14 +58,27 @@ export default function CreateEventDetailsPage() {
 function DetailsForm({ draft, patch }: { draft: DraftEvent; patch: (p: Partial<DraftEvent>) => void }) {
   const router = useRouter();
   const toast = useToast();
-  const organizations = useNest((s) => s.organizations);
+  const allOrgs = useNest((s) => s.organizations);
+  const myOrgs = useNest((s) => s.myOrgs);
+  const categories = useNest((s) => s.taxonomy.event_category);
+  // Owner / Event Manager organizations only (Door Managers can't create events)
+  const organizations = useMemo(
+    () =>
+      myOrgs
+        .filter((o) => o.role === "owner" || o.role === "event_manager")
+        .map((o) => allOrgs.find((x) => x.id === o.id) ?? { id: o.id, name: "Organization", logo: undefined, rating: undefined, ratingCount: undefined }),
+    [myOrgs, allOrgs],
+  );
   const flyerInput = useRef<HTMLInputElement>(null);
   const [flyerBusy, setFlyerBusy] = useState(false);
+  const [galleryBusy, setGalleryBusy] = useState(false);
+  const [saving, setSaving] = useState(false);
 
   const [gallery, setGallery] = useState<string[]>(draft.gallery ?? []);
   const [title, setTitle] = useState(draft.title ?? "");
   const [organizationId, setOrganizationId] = useState(draft.organizationId ?? organizations[0]?.id ?? "");
   const [category, setCategory] = useState(draft.category ?? "");
+  const categoryLabel = categories?.find((c) => c.key === category)?.label ?? category;
   const [tagline, setTagline] = useState(draft.tagline ?? "");
   const [startDate, setStartDate] = useState(draft.startDate ?? "");
   const [endDate, setEndDate] = useState(draft.endDate ?? "");
@@ -62,13 +104,11 @@ function DetailsForm({ draft, patch }: { draft: DraftEvent; patch: (p: Partial<D
     if (!files?.length) return;
     setFlyerBusy(true);
     try {
-      const [f] = await uploadFiles(files);
-      if (f) {
-        patch({ flyer: f.url, cover: f.url });
-        toast("Flyer uploaded", "success");
-      }
+      const url = await uploadEventMedia(files[0], "event_flyer");
+      patch({ flyer: url, cover: url });
+      toast("Flyer uploaded", "success");
     } catch (e) {
-      toast(e instanceof Error ? e.message : "Upload failed", "error");
+      toast(wizardErrorMessage(e), "error");
     } finally {
       setFlyerBusy(false);
       if (flyerInput.current) flyerInput.current.value = "";
@@ -85,7 +125,7 @@ function DetailsForm({ draft, patch }: { draft: DraftEvent; patch: (p: Partial<D
       organizerRating: org?.rating,
       organizerRatingCount: org?.ratingCount,
       category,
-      subtitle: category ? `${category} Event` : draft.subtitle,
+      subtitle: category ? `${categoryLabel} Event` : draft.subtitle,
       tagline: tagline.trim(),
       startDate,
       endDate: endDate || startDate,
@@ -105,15 +145,39 @@ function DetailsForm({ draft, patch }: { draft: DraftEvent; patch: (p: Partial<D
     };
   };
 
-  const next = () => {
+  const next = async () => {
+    if (saving || galleryBusy) return;
     const errs: Record<string, string> = {};
     if (!title.trim()) errs.title = "Event name is required";
+    else if (title.trim().length < 3) errs.title = "Use at least 3 characters";
+    if (!organizationId) errs.organizationId = "Pick the organization hosting this event";
     if (!startDate) errs.startDate = "Start date is required";
     if (endDate && startDate && endDate < startDate) errs.endDate = "End date must be after the start date";
     setErrors(errs);
     if (Object.keys(errs).length) return toast("Please fix the highlighted fields", "error");
     patch({ ...collect(), step: 2 });
+    // first save creates the server draft (resumable); later saves PATCH it
+    setSaving(true);
+    try {
+      await saveDraft();
+    } catch (e) {
+      setSaving(false);
+      return toast(wizardErrorMessage(e), "error");
+    }
+    setSaving(false);
     router.push(WIZARD.eventDetails);
+  };
+
+  const addGallery = async (files: { url: string; name: string; type: string }[]) => {
+    setGalleryBusy(true);
+    try {
+      const urls = await Promise.all(files.map((f) => uploadEventMedia(f, "event_gallery")));
+      setGallery((g) => [...g, ...urls]);
+    } catch (e) {
+      toast(wizardErrorMessage(e), "error");
+    } finally {
+      setGalleryBusy(false);
+    }
   };
 
   const goAi = () => {
@@ -121,7 +185,7 @@ function DetailsForm({ draft, patch }: { draft: DraftEvent; patch: (p: Partial<D
     router.push(WIZARD.aiFlyer);
   };
 
-  const isEdit = draft.id.startsWith("ev-");
+  const isEdit = isEditingLive(draft);
   const flyerCard = (
     <div className="flex flex-col gap-3 rounded-[24px] bg-surface-2 p-4">
           <h3 className="text-sm font-semibold text-text">Event Media & Flyer</h3>
@@ -158,8 +222,10 @@ function DetailsForm({ draft, patch }: { draft: DraftEvent; patch: (p: Partial<D
           title="Upload Event Photo"
           subtitle=""
           buttonLabel="Upload"
-          onUploaded={(files) => setGallery((g) => [...g, ...files.map((f) => f.url)])}
+          purpose="event_gallery"
+          onUploaded={(files) => void addGallery(files)}
         />
+        {galleryBusy && <Spinner className="h-5 w-5" />}
         {gallery.length > 0 && (
           <div className="flex gap-3 overflow-x-auto pb-1">
             {gallery.map((src) => (
@@ -176,7 +242,7 @@ function DetailsForm({ draft, patch }: { draft: DraftEvent; patch: (p: Partial<D
           <Input value={title} onChange={(e) => setTitle(e.target.value)} placeholder="Midnight Garden" invalid={!!errors.title} />
         </Field>
 
-        <Field label="Organization">
+        <Field label="Organization" error={errors.organizationId}>
           <Select
             value={organizationId}
             onChange={(e) => setOrganizationId(e.target.value)}
@@ -190,7 +256,7 @@ function DetailsForm({ draft, patch }: { draft: DraftEvent; patch: (p: Partial<D
             value={category}
             onChange={(e) => setCategory(e.target.value)}
             placeholder="Select category"
-            options={EVENT_CATEGORIES.map((c) => ({ value: c, label: c }))}
+            options={(categories ?? []).map((c) => ({ value: c.key, label: c.label }))}
           />
         </Field>
 
@@ -242,7 +308,7 @@ function DetailsForm({ draft, patch }: { draft: DraftEvent; patch: (p: Partial<D
   );
   const submit = (e: React.FormEvent) => {
     e.preventDefault();
-    next();
+    void next();
   };
 
   // Figma "Edit Event": one page, two columns — media + Save & Continue on the left, fields on the right.
@@ -254,13 +320,13 @@ function DetailsForm({ draft, patch }: { draft: DraftEvent; patch: (p: Partial<D
           <div className="flex flex-col gap-6 lg:sticky lg:top-12">
             {media}
             {flyerCard}
-            <Button type="submit" variant="white" block className="hidden lg:inline-flex">
+            <Button type="submit" variant="white" block className="hidden lg:inline-flex" loading={saving}>
               Save &amp; Continue
             </Button>
           </div>
           <div className="flex max-w-[620px] flex-col gap-6">
             {fields}
-            <Button type="submit" variant="white" block className="mt-2 lg:hidden">
+            <Button type="submit" variant="white" block className="mt-2 lg:hidden" loading={saving}>
               Save &amp; Continue
             </Button>
           </div>
@@ -275,7 +341,7 @@ function DetailsForm({ draft, patch }: { draft: DraftEvent; patch: (p: Partial<D
         <DisplayTitle sub="Event identity and organizer">Create Event</DisplayTitle>
         {media}
         {fields}
-        <Button type="submit" variant="white" block className="mt-2">
+        <Button type="submit" variant="white" block className="mt-2" loading={saving}>
           Next
         </Button>
       </form>

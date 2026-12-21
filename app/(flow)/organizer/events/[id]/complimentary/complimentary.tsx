@@ -1,23 +1,39 @@
 "use client";
 
 import { useRouter } from "next/navigation";
-import { useMemo, useState, type ReactNode } from "react";
+import { useEffect, useMemo, useState, type ReactNode } from "react";
+import { api, errorMessage, isApiError } from "@/lib/api";
+import type { PublicUserDto } from "@/lib/api/types";
 import type { EventItem } from "@/lib/types";
-import { cn, isEmail, ticketCode, uid } from "@/lib/utils";
+import { cn, isEmail } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
 import { Counter, Input } from "@/components/ui/form";
 import { Avatar, EmptyState, Modal } from "@/components/ui/primitives";
 import { useToast } from "@/components/ui/toast";
-import { IconMail } from "@/components/ui/icons";
+import { IconMail, IconPhone } from "@/components/ui/icons";
 import { ticketDetails } from "../../../_components/event-overview";
-import { COMP_GUESTS, useEventOps } from "../_lib/event-ops";
-import { OpsPage } from "../_lib/ops-ui";
+import { useEventOrders, useLoad } from "../_lib/event-ops";
+import { LoadState, OpsPage } from "../_lib/ops-ui";
 
 interface Recipient {
   name: string;
   avatar?: string;
+  /** key used to mark the row as Sent (user id, email or phone) */
   contact: string;
+  userId?: string;
+  email?: string;
+  phone?: string;
 }
+
+/** "+1 (415) 555-2671" → "+14155552671"; null when it isn't a phone number. */
+function asPhone(v: string) {
+  if (!/^\+?[\d\s().-]{7,}$/.test(v)) return null;
+  const digits = v.replace(/\D/g, "");
+  if (digits.length < 7 || digits.length > 15) return null;
+  return `+${digits}`;
+}
+
+const nameOf = (u: PublicUserDto) => u.displayName || [u.firstName, u.lastName].filter(Boolean).join(" ") || "Nest user";
 
 export function ComplimentaryTickets({ id }: { id: string }) {
   return (
@@ -31,21 +47,39 @@ export function ComplimentaryTickets({ id }: { id: string }) {
 function ComplimentaryForm({ event }: { event: EventItem }) {
   const router = useRouter();
   const toast = useToast();
-  const { comps, addComp } = useEventOps(event);
   const [query, setQuery] = useState("");
   const [recipient, setRecipient] = useState<Recipient | null>(null);
   const [typeId, setTypeId] = useState("");
   const [qty, setQty] = useState(1);
+  const [sending, setSending] = useState(false);
+  const [sentNow, setSentNow] = useState<string[]>([]);
 
-  const sentTo = useMemo(() => new Set(comps.map((c) => c.recipientContact)), [comps]);
+  // complimentary orders already issued for this event mark their recipients as Sent
+  const { orders: comps } = useEventOrders(event, { source: "complimentary" });
+  const sentTo = useMemo(() => {
+    const set = new Set(sentNow);
+    for (const o of comps) {
+      const b = o.raw.buyer;
+      [o.raw.userId, b?.id, b?.email?.toLowerCase(), b?.phone].forEach((v) => v && set.add(v));
+    }
+    return set;
+  }, [comps, sentNow]);
 
   const q = query.trim().toLowerCase();
+  const [debounced, setDebounced] = useState("");
+  useEffect(() => {
+    const t = window.setTimeout(() => setDebounced(q), 300);
+    return () => window.clearTimeout(t);
+  }, [q]);
+  // GET /users/search?q= — recipients must be existing Nest accounts
+  const search = useLoad(debounced.length >= 2 ? `users:${debounced}` : null, () => api.users.search({ q: debounced, limit: 20 }));
   const guests = useMemo(
-    () => (q ? COMP_GUESTS.filter((g) => [g.name, g.phone, g.email].some((v) => v.toLowerCase().includes(q))) : COMP_GUESTS),
-    [q],
+    () => (debounced.length >= 2 ? (search.data?.data ?? []).map((u) => ({ id: u.id, name: nameOf(u), avatar: u.avatar })) : []),
+    [search.data, debounced],
   );
-  // Anyone not in the directory can still be invited by typing their email.
-  const emailInvite = isEmail(q) && !guests.some((g) => g.email === q) ? q : null;
+  // Anyone not in the results can still be sent a ticket by typing their account email or phone.
+  const emailInvite = isEmail(q) ? q : null;
+  const phoneInvite = !emailInvite ? asPhone(query.trim()) : null;
 
   const types = event.ticketTypes;
   const selected = types.find((t) => t.id === typeId);
@@ -57,21 +91,27 @@ function ComplimentaryForm({ event }: { event: EventItem }) {
     setQty(1);
   };
 
-  const send = () => {
-    if (!recipient || !selected) return;
-    addComp({
-      id: uid("comp"),
-      recipientName: recipient.name,
-      recipientAvatar: recipient.avatar,
-      recipientContact: recipient.contact,
-      ticketTypeId: selected.id,
-      ticketTypeName: selected.name,
-      qty,
-      code: ticketCode(),
-      createdAt: new Date().toISOString(),
-    });
-    setRecipient(null);
-    router.push(`/organizer/events/${event.id}/complimentary/sent`);
+  // POST /events/:id/complimentary
+  const send = async () => {
+    if (!recipient || !selected || sending) return;
+    setSending(true);
+    try {
+      await api.orders.complimentary(event.id, {
+        userId: recipient.userId,
+        email: recipient.userId ? undefined : recipient.email,
+        phone: recipient.userId || recipient.email ? undefined : recipient.phone,
+        ticketTypeId: selected.id,
+        qty,
+      });
+      setSentNow((l) => [...l, recipient.contact]);
+      setRecipient(null);
+      router.push(`/organizer/events/${event.id}/complimentary/sent`);
+    } catch (e) {
+      if (isApiError(e, "RECIPIENT_NOT_FOUND")) toast("No active Nest account matches this recipient", "error");
+      else toast(errorMessage(e), "error");
+    } finally {
+      setSending(false);
+    }
   };
 
   return (
@@ -91,12 +131,30 @@ function ComplimentaryForm({ event }: { event: EventItem }) {
           sub="Invite by email"
           icon={<IconMail size={20} />}
           sent={sentTo.has(emailInvite)}
-          onSend={() => open({ name: emailInvite, contact: emailInvite })}
+          onSend={() => open({ name: emailInvite, contact: emailInvite, email: emailInvite })}
+        />
+      )}
+      {phoneInvite && (
+        <GuestRow
+          name={phoneInvite}
+          sub="Send by phone number"
+          icon={<IconPhone size={20} />}
+          sent={sentTo.has(phoneInvite)}
+          onSend={() => open({ name: phoneInvite, contact: phoneInvite, phone: phoneInvite })}
         />
       )}
 
-      {guests.length === 0 && !emailInvite ? (
-        <EmptyState title="No guests found" sub="Try a different name or phone number, or type a full email address to invite someone new." />
+      {debounced.length >= 2 && (search.loading || search.error) ? (
+        <LoadState loading={search.loading} error={search.error} onRetry={search.reload} />
+      ) : guests.length === 0 && !emailInvite && !phoneInvite ? (
+        <EmptyState
+          title={debounced.length >= 2 ? "No guests found" : "Find a guest"}
+          sub={
+            debounced.length >= 2
+              ? "Try a different name, or type the full email address or phone number of their Nest account."
+              : "Search by name, or type the email address or phone number of their Nest account."
+          }
+        />
       ) : (
         <div className="flex flex-col gap-4 sm:gap-[30px]">
           {guests.map((g) => (
@@ -104,8 +162,8 @@ function ComplimentaryForm({ event }: { event: EventItem }) {
               key={g.id}
               name={g.name}
               avatar={g.avatar}
-              sent={sentTo.has(g.email)}
-              onSend={() => open({ name: g.name, avatar: g.avatar, contact: g.email })}
+              sent={sentTo.has(g.id)}
+              onSend={() => open({ name: g.name, avatar: g.avatar, contact: g.id, userId: g.id })}
             />
           ))}
         </div>
@@ -144,7 +202,7 @@ function ComplimentaryForm({ event }: { event: EventItem }) {
                 </div>
               );
             })}
-            <Button variant="white" size="lg" block disabled={!selected} onClick={send} className="mt-2">
+            <Button variant="white" size="lg" block disabled={!selected} loading={sending} onClick={send} className="mt-2">
               Send Ticket
             </Button>
           </div>

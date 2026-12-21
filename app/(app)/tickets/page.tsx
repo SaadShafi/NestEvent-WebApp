@@ -1,46 +1,77 @@
 "use client";
 
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
+import { api, errorMessage } from "@/lib/api";
+import { eventFromApi, orderFromApi } from "@/lib/api/mappers";
 import { useNest } from "@/lib/store";
 import { Button } from "@/components/ui/button";
 import { EventCard } from "@/components/ui/event-card";
 import { PillTabs } from "@/components/ui/form";
-import { EmptyState, PageTitle } from "@/components/ui/primitives";
+import { EmptyState, PageTitle, Spinner } from "@/components/ui/primitives";
+import { useToast } from "@/components/ui/toast";
 
 type Tab = "upcoming" | "past";
 
-export default function TicketsPage() {
-  const orders = useNest((s) => s.orders);
-  const events = useNest((s) => s.events);
-  const rsvps = useNest((s) => s.rsvps);
-  const [tab, setTab] = useState<Tab>("upcoming");
+/** Orders that hold tickets (purchases, RSVPs, complimentary) — unpaid / expired ones are left out. */
+const HOLDS_TICKETS = new Set(["paid", "refund_requested", "refund_declined", "partially_refunded", "refunded"]);
 
-  const today = new Date().toISOString().slice(0, 10);
+export default function TicketsPage() {
+  const toast = useToast();
+  const signedIn = useNest((s) => !!s.user);
+  const hydrated = useNest((s) => s.hydrated);
+  const events = useNest((s) => s.events);
+  const [tab, setTab] = useState<Tab>("upcoming");
+  // order ids per tab, as the API scopes them (GET /orders/me?scope=upcoming|past)
+  const [ids, setIds] = useState<Record<Tab, { orderId: string; eventId: string }[]> | null>(null);
+
+  useEffect(() => {
+    if (!hydrated || !signedIn) return;
+    let off = false;
+    (async () => {
+      try {
+        const [up, past] = await Promise.all([api.orders.mine({ scope: "upcoming", limit: 100 }), api.orders.mine({ scope: "past", limit: 100 })]);
+        if (off) return;
+        const keep = (list: typeof up.data) => list.filter((o) => HOLDS_TICKETS.has(o.status));
+        const all = [...keep(up.data), ...keep(past.data)];
+        const st = useNest.getState();
+        st.upsertOrders(all.map((o) => orderFromApi(o)));
+        setIds({
+          upcoming: keep(up.data).map((o) => ({ orderId: o.id, eventId: o.eventId })),
+          past: keep(past.data).map((o) => ({ orderId: o.id, eventId: o.eventId })),
+        });
+        // event cards need the full event
+        const known = new Set(useNest.getState().events.map((e) => e.id));
+        const missing = [...new Set(all.map((o) => o.eventId))].filter((id) => !known.has(id));
+        const loaded = await Promise.allSettled(missing.map((id) => api.events.get(id)));
+        if (off) return;
+        st.upsertEvents(loaded.flatMap((r) => (r.status === "fulfilled" ? [eventFromApi(r.value)] : [])));
+      } catch (e) {
+        if (off) return;
+        toast(errorMessage(e), "error");
+        setIds({ upcoming: [], past: [] });
+      }
+    })();
+    return () => {
+      off = true;
+    };
+  }, [hydrated, signedIn, toast]);
+
   // One card per event (several orders for the same event share its Ticket Order screen).
   const rows = useMemo(() => {
-    const seen = new Set<string>();
-    return orders
-      .map((o) => ({ order: o, event: events.find((e) => e.id === o.eventId) }))
-      .filter((r): r is { order: (typeof orders)[number]; event: NonNullable<(typeof events)[number]> } => {
-        if (!r.event || seen.has(r.event.id)) return false;
-        seen.add(r.event.id);
-        return true;
-      })
-      .map((r) => ({ key: r.order.id, event: r.event }))
-      .concat(
-        // RSVP'd events sit next to purchased ones
-        rsvps
-          .map((r) => ({ key: `rsvp-${r.eventId}`, event: events.find((e) => e.id === r.eventId) }))
-          .filter((r): r is { key: string; event: NonNullable<(typeof events)[number]> } => {
-            if (!r.event || seen.has(r.event.id)) return false;
-            seen.add(r.event.id);
-            return true;
-          }),
-      );
-  }, [orders, events, rsvps]);
-  const upcoming = rows.filter((r) => r.event.startDate >= today);
-  const past = rows.filter((r) => r.event.startDate < today);
-  const list = tab === "upcoming" ? upcoming : past;
+    const build = (list: { orderId: string; eventId: string }[]) => {
+      const seen = new Set<string>();
+      return list.flatMap(({ orderId, eventId }) => {
+        const event = events.find((e) => e.id === eventId);
+        if (!event || seen.has(eventId)) return [];
+        seen.add(eventId);
+        return [{ key: orderId, event }];
+      });
+    };
+    return { upcoming: build(ids?.upcoming ?? []), past: build(ids?.past ?? []) };
+  }, [ids, events]);
+  const list = rows[tab];
+  const total = rows.upcoming.length + rows.past.length;
+  const loading = signedIn && !ids;
 
   return (
     <div className="flex flex-col gap-7">
@@ -54,7 +85,11 @@ export default function TicketsPage() {
         value={tab}
         onChange={setTab}
       />
-      {rows.length === 0 ? (
+      {loading ? (
+        <div className="grid place-items-center py-20">
+          <Spinner />
+        </div>
+      ) : total === 0 ? (
         <EmptyState
           title="You have no tickets yet"
           sub="Find an event you love and grab your ticket. Your orders will show up here."

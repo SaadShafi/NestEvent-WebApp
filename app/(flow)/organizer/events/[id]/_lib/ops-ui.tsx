@@ -1,15 +1,16 @@
 "use client";
 
 import type { ReactNode, SVGProps } from "react";
+import { errorMessage } from "@/lib/api";
 import { useNest } from "@/lib/store";
 import type { EventItem } from "@/lib/types";
 import { cn } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
 import { FlowPage } from "@/components/shell/flow-layout";
-import { DisplayTitle } from "@/components/ui/primitives";
+import { DisplayTitle, EmptyState, Spinner } from "@/components/ui/primitives";
 import { IconCheck, IconClose } from "@/components/ui/icons";
 import { eventRole } from "@/lib/team-role";
-import { stamp } from "./event-ops";
+import { stamp, useOpsEvent } from "./event-ops";
 
 /* ---------- icons used only by the event-ops screens ---------- */
 
@@ -109,7 +110,7 @@ export function UnderlineTabs<T extends string>({ tabs, value, onChange }: { tab
 }
 
 /** Figma scan tile: green check + "Scanned", or scan glyph + "Scan" (clickable). */
-export function ScanTile({ scanned, onScan, refunded }: { scanned: boolean; onScan?: () => void; refunded?: boolean }) {
+export function ScanTile({ scanned, onScan, refunded, busy }: { scanned: boolean; onScan?: () => void; refunded?: boolean; busy?: boolean }) {
   const cls = "flex h-14 w-[128px] shrink-0 items-center justify-center gap-2 rounded-[18px] bg-[#262626] text-[16px] text-text sm:h-[80px] sm:w-[175px] sm:gap-3 sm:rounded-[22px] sm:text-[22px]";
   if (refunded) return <span className={cn(cls, "text-danger")}>Refunded</span>;
   if (scanned)
@@ -122,8 +123,8 @@ export function ScanTile({ scanned, onScan, refunded }: { scanned: boolean; onSc
       </span>
     );
   return (
-    <button type="button" onClick={onScan} className={cn(cls, "transition hover:bg-surface-3")}>
-      <IconScan size={26} className="h-5 w-5 sm:h-7 sm:w-7" />
+    <button type="button" onClick={onScan} disabled={busy || !onScan} className={cn(cls, "transition hover:bg-surface-3 disabled:opacity-60")}>
+      {busy ? <Spinner className="h-5 w-5 sm:h-7 sm:w-7" /> : <IconScan size={26} className="h-5 w-5 sm:h-7 sm:w-7" />}
       Scan
     </button>
   );
@@ -136,12 +137,15 @@ export function TicketUnitRow({
   eventAt,
   refunded,
   onScan,
+  busy,
 }: {
   name: string;
   scannedAt?: string;
   eventAt: string;
   refunded?: boolean;
-  onScan: () => void;
+  /** undefined = this row can't be scanned from here */
+  onScan?: () => void;
+  busy?: boolean;
 }) {
   return (
     <li className="flex items-center gap-3 rounded-[26px] bg-surface p-2 pl-5 sm:rounded-[30px] sm:pl-6">
@@ -149,12 +153,20 @@ export function TicketUnitRow({
         <span className="truncate text-[17px] font-bold text-text sm:text-[20px]">{name}</span>
         <span className="truncate text-[13px] text-text/90 sm:text-[15px]">{scannedAt ? `Scanned ${stamp(scannedAt)}` : `Scan ${stamp(eventAt)}`}</span>
       </div>
-      <ScanTile scanned={!!scannedAt} refunded={refunded} onScan={onScan} />
+      <ScanTile scanned={!!scannedAt} refunded={refunded} onScan={onScan} busy={busy} />
     </li>
   );
 }
 
-/** FlowPage wrapper for the event-ops screens: resolves the event and handles loading / deleted events. */
+/** What OpsPage hands its screen besides the event. */
+export interface OpsContext {
+  /** Refetch GET /events/:id. */
+  reload: () => void;
+  /** Replace the event after a PATCH (keeps the store in sync). */
+  setEvent: (ev: EventItem) => void;
+}
+
+/** FlowPage wrapper for the event-ops screens: loads the event from the API and handles loading / missing events and roles. */
 export function OpsPage({
   id,
   width = "lg",
@@ -163,25 +175,26 @@ export function OpsPage({
   children,
   doorManager,
 }: {
-  /** Door Managers may open this screen (Ticket Scanner); every other ops screen is owner / Event Manager only. */
+  /** Door Managers may open this screen (Ticket Scanner, guest list); every other ops screen is owner / Event Manager only. */
   doorManager?: boolean;
   id: string;
-  width?: "md" | "lg" | "xl";
+  width?: "md" | "lg" | "xl" | "full";
   /** Text next to the back arrow (Figma uses the screen name on some screens). */
   title?: string;
   asideClassName?: string;
-  children: (event: EventItem) => ReactNode;
+  children: (event: EventItem, ctx: OpsContext) => ReactNode;
 }) {
-  const hydrated = useNest((s) => s.hydrated);
-  const event = useNest((s) => s.events.find((e) => e.id === id));
-  const organizations = useNest((s) => s.organizations);
-  const user = useNest((s) => s.user);
+  const { event, status, error, reload, setEvent } = useOpsEvent(id);
+  // re-render when the user's organization roles load
+  const myOrgs = useNest((s) => s.myOrgs);
   const back = `/organizer/events/${id}`;
 
-  if (!hydrated) {
+  if (!event && status === "loading") {
     return (
       <FlowPage title="Back" backHref={back} width={width}>
-        <p className="text-dim">Loading…</p>
+        <div className="flex justify-center py-16">
+          <Spinner />
+        </div>
       </FlowPage>
     );
   }
@@ -189,15 +202,23 @@ export function OpsPage({
     return (
       <FlowPage title="Back" backHref="/organizer/events" width={width}>
         <div className="flex flex-col items-start gap-4">
-          <p className="text-lg text-text">This event no longer exists.</p>
-          <Button variant="white" href="/organizer/events">
-            Back to My Events
-          </Button>
+          <p className="text-lg text-text">{status === "missing" ? "This event no longer exists." : errorMessage(error, "We couldn't load this event.")}</p>
+          <div className="flex gap-3">
+            {status === "error" && (
+              <Button variant="primary" onClick={reload}>
+                Try Again
+              </Button>
+            )}
+            <Button variant="white" href="/organizer/events">
+              Back to My Events
+            </Button>
+          </div>
         </div>
       </FlowPage>
     );
   }
-  if (!doorManager && eventRole(event, organizations, user) === "Door Manager") {
+  void myOrgs;
+  if (!doorManager && eventRole(event) === "Door Manager") {
     return (
       <FlowPage title="Back" backHref={back} width={width}>
         <div className="flex flex-col items-start gap-4">
@@ -211,8 +232,45 @@ export function OpsPage({
   }
   return (
     <FlowPage title={title} backHref={back} width={width} asideClassName={asideClassName}>
-      {children(event)}
+      {children(event, { reload, setEvent })}
     </FlowPage>
+  );
+}
+
+/** "Load more" button under paged lists. */
+export function LoadMore({ show, loading, onClick }: { show: boolean; loading?: boolean; onClick: () => void }) {
+  if (!show) return null;
+  return (
+    <div className="flex justify-center">
+      <Button variant="ghost" size="sm" loading={loading} onClick={onClick}>
+        Load more
+      </Button>
+    </div>
+  );
+}
+
+/** Centered spinner / error with retry for a screen section. */
+export function LoadState({ loading, error, onRetry }: { loading?: boolean; error?: unknown; onRetry?: () => void }) {
+  if (loading) {
+    return (
+      <div className="flex justify-center py-12">
+        <Spinner />
+      </div>
+    );
+  }
+  if (!error) return null;
+  return (
+    <EmptyState
+      title="Couldn't load this"
+      sub={errorMessage(error)}
+      action={
+        onRetry ? (
+          <Button variant="white" onClick={onRetry}>
+            Try Again
+          </Button>
+        ) : undefined
+      }
+    />
   );
 }
 

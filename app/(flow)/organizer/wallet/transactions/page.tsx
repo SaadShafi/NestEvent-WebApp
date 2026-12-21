@@ -1,11 +1,11 @@
 "use client";
 
 import { useMemo, useState } from "react";
-import { sameDay, useWallet } from "@/lib/wallet-store";
+import { sameDay, useActiveOrg, useOrgWallet } from "@/lib/wallet-store";
 import { FlowPage } from "@/components/shell/flow-layout";
 import { PillTabs } from "@/components/ui/form";
 import { DisplayTitle, EmptyState } from "@/components/ui/primitives";
-import { DatePill, TX_TABS, TransactionRow, WalletReady, type TxTab } from "../_components/wallet-ui";
+import { CancelWithdrawalButton, DatePill, TX_TABS, TransactionRow, WalletLoading, WalletReady, type TxTab } from "../_components/wallet-ui";
 
 export default function TransactionsPage() {
   return (
@@ -25,12 +25,14 @@ export default function TransactionsPage() {
 }
 
 function Transactions() {
-  const transactions = useWallet((s) => s.transactions);
+  const { orgId, isOwner } = useActiveOrg();
+  const { rows: transactions, loading, reload } = useOrgWallet(orgId);
   const [tab, setTab] = useState<TxTab>("completed");
   const [date, setDate] = useState(() => new Date());
 
+  // pending requests stay listed until they're resolved, whatever day they were made
   const rows = useMemo(
-    () => transactions.filter((t) => t.status === tab && sameDay(new Date(t.at), date)),
+    () => transactions.filter((t) => t.status === tab && (tab === "pending" || sameDay(new Date(t.at), date))),
     [transactions, tab, date],
   );
   const isToday = sameDay(date, new Date());
@@ -53,15 +55,21 @@ function Transactions() {
         )}
       </div>
       <PillTabs<TxTab> size="md" tabs={TX_TABS} value={tab} onChange={setTab} />
-      {rows.length === 0 ? (
+      {loading ? (
+        <WalletLoading />
+      ) : rows.length === 0 ? (
         <EmptyState
           title={tab === "pending" ? "Nothing pending" : "No transactions"}
-          sub={`No ${tab === "pending" ? "pending requests" : "transactions"} on ${label}.`}
+          sub={tab === "pending" ? "Deposit and withdrawal requests waiting for review show up here." : `No transactions on ${label}.`}
         />
       ) : (
         <div className="flex flex-col">
           {rows.map((t) => (
-            <TransactionRow key={t.id} tx={t} />
+            <TransactionRow
+              key={t.id}
+              tx={t}
+              action={isOwner && t.withdrawalId ? <CancelWithdrawalButton id={t.withdrawalId} onDone={reload} /> : undefined}
+            />
           ))}
         </div>
       )}

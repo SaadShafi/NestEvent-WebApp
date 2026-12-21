@@ -9,14 +9,15 @@ import { Checkbox, Field, Input, PasswordInput } from "@/components/ui/form";
 import { IconAppleLogo, IconGoogleLogo } from "@/components/ui/icons";
 import { useToast } from "@/components/ui/toast";
 import { takeNext } from "@/lib/auth-next";
+import { errorMessage, isApiError } from "@/lib/api";
+import { login, type NextStep } from "@/lib/api/session";
 import { useNest } from "@/lib/store";
 import { isEmail } from "@/lib/utils";
 
 export default function SignInPage() {
   const router = useRouter();
   const toast = useToast();
-  const signIn = useNest((s) => s.signIn);
-  const onboarded = useNest((s) => s.onboarded);
+  const role = useNest((s) => s.role);
 
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
@@ -24,14 +25,26 @@ export default function SignInPage() {
   const [errors, setErrors] = useState<{ email?: string; password?: string }>({});
   const [busy, setBusy] = useState(false);
 
-  const finish = (addr: string) => {
-    signIn(addr);
+  const finish = (step: NextStep, addr: string) => {
+    if (step === "verify-email") {
+      toast("Verify your email to continue", "info");
+      router.push(`/auth/verify?flow=signup&email=${encodeURIComponent(addr)}`);
+      return;
+    }
+    if (step === "terms") {
+      router.push("/auth/terms");
+      return;
+    }
+    if (step === "verify-phone") {
+      router.push(`/auth/verify?flow=phone`);
+      return;
+    }
     toast("Welcome back!", "success");
     const next = takeNext();
-    router.push(onboarded ? (next ?? "/dashboard") : "/onboarding/interests");
+    router.push(step === "done" ? (next ?? "/dashboard") : "/onboarding/interests");
   };
 
-  const submit = (e: FormEvent) => {
+  const submit = async (e: FormEvent) => {
     e.preventDefault();
     const next: typeof errors = {};
     if (!isEmail(email.trim())) next.email = "Enter a valid email address";
@@ -39,12 +52,21 @@ export default function SignInPage() {
     setErrors(next);
     if (Object.keys(next).length) return;
     setBusy(true);
-    finish(email.trim());
+    try {
+      void remember;
+      finish(await login(email.trim(), password, role), email.trim());
+    } catch (err) {
+      if (isApiError(err, "INVALID_CREDENTIALS")) setErrors({ password: "Incorrect email or password" });
+      else if (isApiError(err, "ACCOUNT_PENDING_DELETION")) toast("This account is scheduled for deletion. Sign in again from the app to cancel it.", "error");
+      else toast(errorMessage(err), "error");
+    } finally {
+      setBusy(false);
+    }
   };
 
+  // Apple / Google need their client SDK ID tokens (POST /auth/social/*), which aren't configured for the web app yet.
   const social = (provider: "Apple" | "Google") => {
-    toast(`Signed in with ${provider}`, "success");
-    finish(provider === "Apple" ? "jon@icloud.com" : "jon@gmail.com");
+    toast(`${provider} sign-in isn't available on the web yet. Use email and password.`, "info");
   };
 
   return (

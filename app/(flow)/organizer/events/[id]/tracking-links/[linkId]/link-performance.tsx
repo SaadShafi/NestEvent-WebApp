@@ -1,46 +1,61 @@
 "use client";
 
 import { useRouter } from "next/navigation";
-import { useMemo, useState } from "react";
+import { useState } from "react";
+import { api, errorMessage, fromCents, isApiError } from "@/lib/api";
+import { trackingFromApi } from "@/lib/api/mappers";
+import type { TrackingPerformanceDto } from "@/lib/api/types";
 import { compact, money } from "@/lib/data";
-import { conversion, eventLinks } from "@/lib/marketing";
-import { useNest } from "@/lib/store";
-import type { EventItem, TrackingLink } from "@/lib/types";
-import { copyText, hashString } from "@/lib/utils";
+import { conversion } from "@/lib/marketing";
+import type { EventItem } from "@/lib/types";
+import { copyText } from "@/lib/utils";
 import { LineChart } from "@/app/(app)/dashboard/_components/charts";
 import { Button } from "@/components/ui/button";
-import { Field, Input } from "@/components/ui/form";
-import { IconEdit, IconTrash } from "@/components/ui/icons";
+import { IconTrash } from "@/components/ui/icons";
 import { EmptyState, Modal } from "@/components/ui/primitives";
 import { useToast } from "@/components/ui/toast";
-import { OpsPage } from "../../_lib/ops-ui";
+import { useLoad } from "../../_lib/event-ops";
+import { LoadState, OpsPage } from "../../_lib/ops-ui";
 import { MiniStat, SourceIcon } from "../../_lib/marketing-ui";
 import { ChoicePills } from "../../../new/_lib/wizard-ui";
 
 type Range = "7" | "30" | "90" | "all";
+const PERIOD: Record<Range, "7d" | "30d" | "90d" | "all"> = { "7": "7d", "30": "30d", "90": "90d", all: "all" };
 
-/** Spread a total over `n` buckets with a stable, link-specific shape. */
-function series(link: TrackingLink, total: number, n: number, salt: string) {
-  const weights = Array.from({ length: n }, (_, i) => 1 + (hashString(`${link.id}-${salt}-${i}`) % 9));
-  const sum = weights.reduce((a, b) => a + b, 0);
-  return weights.map((w) => Math.round((w / sum) * total));
+/** clicksByDay entries come as { date, clicks } or "YYYY-MM-DD:n" / "YYYY-MM-DD=n" strings. */
+function dailyClicks(list: TrackingPerformanceDto["clicksByDay"]) {
+  return (list ?? []).flatMap((d) => {
+    if (typeof d === "object" && d) return [{ date: String(d.date), clicks: Number(d.clicks) || 0 }];
+    if (typeof d !== "string") return [];
+    try {
+      const o = JSON.parse(d) as { date?: string; clicks?: number };
+      if (o && typeof o === "object" && o.date) return [{ date: o.date, clicks: Number(o.clicks) || 0 }];
+    } catch {
+      /* not JSON */
+    }
+    const m = d.match(/^(\d{4}-\d{2}-\d{2})\s*[:=,|]\s*(\d+)$/);
+    return m ? [{ date: m[1], clicks: Number(m[2]) }] : [];
+  });
 }
 
-function chartFor(link: TrackingLink, range: Range) {
-  const now = new Date();
-  if (range === "7") {
-    const labels = Array.from({ length: 7 }, (_, i) => new Date(now.getTime() - (6 - i) * 864e5).toLocaleDateString("en-US", { weekday: "short" }));
-    return { labels, share: 0.12 };
+const dayLabel = (date: string, withWeekday: boolean) =>
+  new Date(`${date}T12:00:00`).toLocaleDateString("en-US", withWeekday ? { weekday: "short" } : { month: "short", day: "numeric" });
+
+/** Daily clicks → at most ~14 chart points (longer periods are summed per bucket). */
+function chartOf(list: TrackingPerformanceDto["clicksByDay"]) {
+  const days = dailyClicks(list).sort((a, b) => (a.date < b.date ? -1 : 1));
+  const size = Math.max(1, Math.ceil(days.length / 14));
+  const labels: string[] = [];
+  const values: number[] = [];
+  for (let i = 0; i < days.length; i += size) {
+    const chunk = days.slice(i, i + size);
+    labels.push(dayLabel(chunk[0].date, days.length <= 7));
+    values.push(chunk.reduce((n, d) => n + d.clicks, 0));
   }
-  if (range === "30") return { labels: ["Wk 1", "Wk 2", "Wk 3", "Wk 4", "Wk 5"], share: 0.4 };
-  const months = range === "90" ? 3 : 6;
-  const labels = Array.from({ length: months }, (_, i) =>
-    new Date(now.getFullYear(), now.getMonth() - (months - 1 - i), 1).toLocaleDateString("en-US", { month: "short" }),
-  );
-  return { labels, share: range === "90" ? 0.75 : 1 };
+  return { labels, values, total: values.reduce((a, b) => a + b, 0) };
 }
 
-/** Figma "Link Performance": header + Copy Link, Clicks / Sales / Revenue / Conversion, range pills, Clicks & Sales chart, delete. */
+/** Figma "Link Performance": header + Copy Link, Clicks / Sales / Revenue / Conversion, range pills, clicks chart, delete. */
 export function LinkPerformance({ id, linkId }: { id: string; linkId: string }) {
   return <OpsPage id={id} width="lg">{(event) => <Performance event={event} linkId={linkId} />}</OpsPage>;
 }
@@ -48,30 +63,54 @@ export function LinkPerformance({ id, linkId }: { id: string; linkId: string }) 
 function Performance({ event, linkId }: { event: EventItem; linkId: string }) {
   const router = useRouter();
   const toast = useToast();
-  const updateEvent = useNest((s) => s.updateEvent);
-  const list = eventLinks(event);
-  const link = list.find((l) => l.id === linkId);
   const [range, setRange] = useState<Range>("all");
-  const [metric, setMetric] = useState<"clicks" | "sales">("clicks");
-  const [rename, setRename] = useState<string | null>(null);
   const [confirm, setConfirm] = useState(false);
+  const [busy, setBusy] = useState<"toggle" | "delete" | null>(null);
   const back = `/organizer/events/${event.id}/tracking-links`;
 
-  const chart = useMemo(() => {
-    if (!link) return null;
-    const { labels, share } = chartFor(link, range);
-    const total = Math.round((metric === "clicks" ? link.clicks : link.sales) * share);
-    return { labels, values: series(link, total, labels.length, `${range}-${metric}`), total };
-  }, [link, range, metric]);
+  // GET /tracking-links/:id?period=7d|30d|90d|all
+  const res = useLoad<TrackingPerformanceDto>(`${linkId}:${range}`, () => api.trackingLinks.performance(linkId, PERIOD[range]));
+  const [last, setLast] = useState<TrackingPerformanceDto | null>(null);
+  if (res.data && res.data !== last) setLast(res.data);
+  const perf = res.data ?? last;
 
-  if (!link || !chart) return <EmptyState title="Tracking link not found" action={<Button href={back}>All tracking links</Button>} />;
+  if (!perf) {
+    if (res.loading) return <LoadState loading />;
+    return <EmptyState title="Tracking link not found" sub={res.error ? errorMessage(res.error) : undefined} action={<Button href={back}>All tracking links</Button>} />;
+  }
 
-  const scale = chartFor(link, range).share;
-  const clicks = Math.round(link.clicks * scale);
-  const sales = Math.round(link.sales * scale);
-  const revenue = Math.round(link.revenue * scale);
-  const save = (patch: Partial<TrackingLink>) => updateEvent(event.id, { trackingLinks: list.map((l) => (l.id === link.id ? { ...l, ...patch } : l)) });
-  const date = (iso?: string) => (iso ? new Date(iso).toLocaleDateString("en-US", { month: "short", day: "numeric", year: "numeric" }) : "No activity yet");
+  const link = trackingFromApi(perf);
+  const stats = perf.periodStats;
+  const chart = chartOf(perf.clicksByDay);
+  const date = (iso?: string) => (iso ? new Date(iso).toLocaleDateString("en-US", { month: "short", day: "numeric", year: "numeric" }) : "");
+
+  // POST /tracking-links/:id/activate | deactivate
+  const toggle = async () => {
+    setBusy("toggle");
+    try {
+      const dto = link.active ? await api.trackingLinks.deactivate(link.id) : await api.trackingLinks.activate(link.id);
+      toast(dto.active ? "Link activated" : "Link deactivated: it keeps its metrics but stops tracking new sales", "info");
+      res.reload();
+    } catch (e) {
+      toast(errorMessage(e), "error");
+    } finally {
+      setBusy(null);
+    }
+  };
+  // DELETE /tracking-links/:id (only links that never had a sale)
+  const remove = async () => {
+    setBusy("delete");
+    try {
+      await api.trackingLinks.remove(link.id);
+      toast("Tracking link deleted", "info");
+      router.push(back);
+    } catch (e) {
+      setBusy(null);
+      setConfirm(false);
+      toast(isApiError(e, "TRACKING_LINK_HAS_SALES") ? "This link has sales, so it can't be deleted. Deactivate it instead." : errorMessage(e), "error");
+      res.reload();
+    }
+  };
 
   return (
     <div className="flex flex-col gap-6">
@@ -82,29 +121,33 @@ function Performance({ event, linkId }: { event: EventItem; linkId: string }) {
         <div className="flex min-w-0 flex-1 flex-col gap-0.5">
           <span className="flex items-center gap-2">
             <span className="truncate text-[22px] font-semibold text-text">{link.name}</span>
-            <button type="button" onClick={() => setRename(link.name)} className="grid h-8 w-8 place-items-center rounded-full bg-surface-3 text-text hover:bg-surface" aria-label="Rename link">
-              <IconEdit size={14} />
-            </button>
           </span>
-          <span className="text-sm text-dim">{link.source}</span>
-          <span className="truncate text-sm text-muted">{link.url}</span>
+          <span className="text-sm text-dim">{perf.label || link.source}</span>
+          {link.url && <span className="truncate text-sm text-muted">{link.url}</span>}
         </div>
-        <Button
-          size="sm"
-          onClick={async () => {
-            const ok = await copyText(link.url);
-            toast(ok ? "Link copied" : "Could not copy link", ok ? "success" : "error");
-          }}
-        >
-          Copy Link
-        </Button>
+        <div className="flex flex-wrap gap-2">
+          {link.publishable && link.url && (
+            <Button
+              size="sm"
+              onClick={async () => {
+                const ok = await copyText(link.url);
+                toast(ok ? "Link copied" : "Could not copy link", ok ? "success" : "error");
+              }}
+            >
+              Copy Link
+            </Button>
+          )}
+          <Button size="sm" variant={link.active ? "ghost" : "white"} loading={busy === "toggle"} onClick={toggle}>
+            {link.active ? "Deactivate" : "Activate"}
+          </Button>
+        </div>
       </div>
 
       <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
-        <MiniStat label="Clicks" value={compact(clicks)} />
-        <MiniStat label="Sales" value={sales} />
-        <MiniStat label="Revenue" value={money(revenue)} />
-        <MiniStat label="Conversion" value={conversion(sales, clicks)} />
+        <MiniStat label="Clicks" value={compact(stats.clicks)} />
+        <MiniStat label="Sales" value={stats.orders} />
+        <MiniStat label="Revenue" value={money(fromCents(stats.netSales))} />
+        <MiniStat label="Conversion" value={conversion(stats.orders, stats.clicks)} />
       </div>
 
       <ChoicePills
@@ -120,22 +163,15 @@ function Performance({ event, linkId }: { event: EventItem; linkId: string }) {
 
       <div className="flex flex-col gap-4 rounded-[28px] bg-surface-2 p-5">
         <div className="flex flex-wrap items-center justify-between gap-3">
-          <h2 className="text-[18px] font-semibold text-text">Clicks &amp; Sales</h2>
-          <div className="w-[220px]">
-            <ChoicePills
-              value={metric}
-              onChange={setMetric}
-              options={[
-                { value: "clicks", label: "Clicks" },
-                { value: "sales", label: "Sales" },
-              ]}
-            />
-          </div>
+          <h2 className="text-[18px] font-semibold text-text">Clicks</h2>
+          <span className="text-xs text-dim">{perf.periodLabel}</span>
         </div>
-        {chart.total === 0 ? (
-          <p className="py-10 text-center text-sm text-dim">No {metric} in this period yet.</p>
+        {res.loading ? (
+          <LoadState loading />
+        ) : chart.total === 0 ? (
+          <p className="py-10 text-center text-sm text-dim">No clicks in this period yet.</p>
         ) : (
-          <LineChart values={chart.values} labels={chart.labels} highlightLabel={`${Math.max(...chart.values)}: ${metric} at peak`} />
+          <LineChart values={chart.values} labels={chart.labels} highlightLabel={`${Math.max(...chart.values)}: clicks at peak`} />
         )}
       </div>
 
@@ -145,38 +181,22 @@ function Performance({ event, linkId }: { event: EventItem; linkId: string }) {
           <span className="text-sm text-text">{date(link.createdAt)}</span>
         </div>
         <div className="flex flex-col gap-1 rounded-[24px] bg-surface-2 px-5 py-4">
-          <span className="text-xs text-dim">Last Activity</span>
-          <span className="text-sm text-text">{date(link.lastActivity)}</span>
+          <span className="text-xs text-dim">Status</span>
+          <span className="text-sm text-text">{link.active ? "Active" : `Deactivated ${date(perf.deactivatedAt)}`.trim()}</span>
         </div>
       </div>
 
       <div className="flex flex-wrap items-center gap-4 rounded-[24px] bg-[#2a1616] px-5 py-4">
         <span className="flex min-w-0 flex-1 flex-col">
           <span className="text-[15px] font-semibold text-danger">Delete Tracking Link</span>
-          <span className="text-xs text-danger/80">You can only delete this link if it has not generated any sales.</span>
+          <span className="text-xs text-danger/80">
+            {link.deletable ? "You can only delete this link if it has not generated any sales." : "This link has sales, so it can't be deleted. Deactivate it instead."}
+          </span>
         </span>
-        <Button variant="danger" size="sm" icon={<IconTrash size={15} />} disabled={link.sales > 0} onClick={() => setConfirm(true)}>
+        <Button variant="danger" size="sm" icon={<IconTrash size={15} />} disabled={!link.deletable} onClick={() => setConfirm(true)}>
           Delete
         </Button>
       </div>
-
-      <Modal open={rename !== null} onClose={() => setRename(null)} title="Rename Link">
-        <Field label="Link Name">
-          <Input value={rename ?? ""} onChange={(e) => setRename(e.target.value)} maxLength={40} />
-        </Field>
-        <Button
-          className="mt-5"
-          block
-          disabled={!rename?.trim()}
-          onClick={() => {
-            save({ name: rename!.trim() });
-            setRename(null);
-            toast("Link renamed", "success");
-          }}
-        >
-          Save
-        </Button>
-      </Modal>
 
       <Modal open={confirm} onClose={() => setConfirm(false)} title="Delete this link?">
         <p className="text-sm text-muted">{link.name} will stop tracking clicks. Anyone who opens it still reaches the event page.</p>
@@ -184,15 +204,7 @@ function Performance({ event, linkId }: { event: EventItem; linkId: string }) {
           <Button variant="ghost" onClick={() => setConfirm(false)}>
             Cancel
           </Button>
-          <Button
-            variant="danger"
-            icon={<IconTrash size={16} />}
-            onClick={() => {
-              updateEvent(event.id, { trackingLinks: list.filter((l) => l.id !== link.id) });
-              toast("Tracking link deleted", "info");
-              router.push(back);
-            }}
-          >
+          <Button variant="danger" icon={<IconTrash size={16} />} loading={busy === "delete"} onClick={remove}>
             Delete
           </Button>
         </div>
