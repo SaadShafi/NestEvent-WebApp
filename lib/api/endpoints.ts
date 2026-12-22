@@ -138,6 +138,8 @@ export const payments = {
 
 // ---------------------------------------------------------------- Discovery (8)
 export const discovery = {
+  /** BUG-02: Country dropdown; send `code` or `name` as location.country. */
+  countries: () => http.get<T.CountryDto[]>("/discovery/countries", { noAuth: true }),
   categories: () => http.get<string[]>("/discovery/categories", { noAuth: true }),
   interests: () => http.get<string[]>("/discovery/interests", { noAuth: true }),
   featured: (q?: Page) => http.list<T.EventDto>("/discovery/featured", q, { noAuth: true }),

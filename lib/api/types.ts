@@ -22,6 +22,11 @@ export interface TokensDto {
 }
 
 export interface UserStatsDto { posts: number; followers: number; following: number }
+/** GET /discovery/countries (BUG-02). */
+export interface CountryDto {
+  code: string;
+  name: string;
+}
 export interface LocationDto {
   address?: string;
   city?: string;

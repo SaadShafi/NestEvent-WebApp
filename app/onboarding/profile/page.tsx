@@ -6,15 +6,17 @@ import { FlowPage } from "@/components/shell/flow-layout";
 import { Button } from "@/components/ui/button";
 import { Field, Input, Textarea, Toggle } from "@/components/ui/form";
 import { IconInstagram, IconPlus, IconSnapchat, IconX, IconYoutube } from "@/components/ui/icons";
-import { LocationInput } from "@/components/ui/location-input";
+import { PlaceBlock, useCountries, type PlaceValue } from "@/components/ui/place-fields";
 import { DisplayTitle, Spinner } from "@/components/ui/primitives";
 import { useToast } from "@/components/ui/toast";
 import { MediaThumb, PhotoGuidelineTile } from "@/components/ui/uploader";
 import { errorMessage, type Dto } from "@/lib/api";
 import { useNest } from "@/lib/store";
+import { focusFirstError } from "@/lib/focus-error";
+import { placeErrors } from "@/lib/place";
 import { socialErrors, socialFieldErrors, type FormSocialKey, type SocialErrors } from "@/lib/socials";
-import type { LocationValue, SocialLinks } from "@/lib/types";
-import { displayNameError, displayNameSaveError, loadMe, saveProfile, uploadAvatar } from "../_lib/profile";
+import type { SocialLinks } from "@/lib/types";
+import { displayNameError, displayNameSaveError, loadMe, profileFieldErrors, saveProfile, uploadAvatar } from "../_lib/profile";
 
 type SocialKey = FormSocialKey;
 
@@ -43,11 +45,17 @@ export default function ProfileSetupPage() {
   const [social, setSocial] = useState<SocialLinks>({});
   const [enabled, setEnabled] = useState<Record<SocialKey, boolean>>({ instagram: false, x: false, youtube: false, snapchat: false });
   const [showSocial, setShowSocial] = useState(true);
-  const [country, setCountry] = useState("");
-  const [city, setCity] = useState("");
-  const [location, setLocation] = useState<LocationValue | null>(null);
-  const [zipcode, setZipcode] = useState("");
-  const [errors, setErrors] = useState<{ name?: string }>({});
+  const countries = useCountries();
+  const [place, setPlace] = useState<PlaceValue>({ country: "", city: "", zipcode: "", location: null });
+  const patchPlace = (p: Partial<PlaceValue>) => {
+    setPlace((v) => ({ ...v, ...p }));
+    setErrors((e) => {
+      const next = { ...e };
+      for (const k of Object.keys(p)) delete next[k as keyof typeof e];
+      return next;
+    });
+  };
+  const [errors, setErrors] = useState<{ name?: string; country?: string; city?: string; zipcode?: string; location?: string }>({});
   const [linkErrors, setLinkErrors] = useState<SocialErrors>({});
 
   // Prefill once per account from the store user, then the API profile (display name lives there only).
@@ -68,10 +76,8 @@ export default function ProfileSetupPage() {
       });
     }
     if (u.location) {
-      setLocation(u.location);
-      setCountry(u.location.country ?? "");
-      setCity(u.location.city ?? "");
-      setZipcode(u.location.zipcode ?? "");
+      const l = u.location;
+      setPlace({ location: l.address ? l : null, country: l.country ?? "", city: l.city ?? "", zipcode: l.zipcode ?? "" });
     }
     let cancelled = false;
     loadMe()
@@ -104,15 +110,6 @@ export default function ProfileSetupPage() {
     }
   };
 
-  const onLocation = (v: LocationValue | null) => {
-    setLocation(v);
-    if (v) {
-      if (v.country) setCountry(v.country);
-      if (v.city) setCity(v.city);
-      if (v.zipcode) setZipcode(v.zipcode);
-    }
-  };
-
   const rows = () =>
     Object.fromEntries(SOCIALS.map(({ key }) => [key, { url: social[key] ?? "", on: enabled[key] }])) as Record<
       SocialKey,
@@ -125,31 +122,34 @@ export default function ProfileSetupPage() {
     const linkErrs = socialErrors(links);
     setLinkErrors(linkErrs);
     if (Object.keys(linkErrs).length) setShowSocial(true);
-    if (!displayName.trim()) {
-      setErrors({ name: "Display name is required" });
-      return;
-    }
-    if (Object.keys(linkErrs).length) return;
+    // BUG-02: every field is checked in one pass; no request while any is invalid
+    const errs: typeof errors = { ...placeErrors(countries, place) };
+    if (!displayName.trim()) errs.name = "Display name is required";
+    setErrors(errs);
+    if (Object.keys(errs).length || Object.keys(linkErrs).length) return focusFirstError();
     setSaving(true);
     const nameErr = await displayNameError(displayName, me?.displayName);
     if (nameErr) {
       setErrors({ name: nameErr });
       setSaving(false);
-      return;
+      return focusFirstError();
     }
     setErrors({});
     try {
-      await saveProfile(me, { displayName, bio, avatar, socials: links, location, city, country, zipcode });
+      await saveProfile(me, { displayName, bio, avatar, socials: links, location: place.location, city: place.city, country: place.country, zipcode: place.zipcode });
       setOnboarded(true);
       toast("You're all set!", "success");
       router.push("/dashboard");
     } catch (err) {
       const nameError = displayNameSaveError(err);
       const apiLinkErrs = socialFieldErrors(err);
+      const fieldErrs = profileFieldErrors(err);
       if (nameError) setErrors({ name: nameError });
-      else if (Object.keys(apiLinkErrs).length) {
+      else if (Object.keys(apiLinkErrs).length || Object.keys(fieldErrs).length) {
         setLinkErrors(apiLinkErrs);
-        setShowSocial(true);
+        if (Object.keys(apiLinkErrs).length) setShowSocial(true);
+        setErrors({ name: fieldErrs.displayName, country: fieldErrs.country, city: fieldErrs.city, zipcode: fieldErrs.zipcode, location: fieldErrs.address });
+        focusFirstError();
       } else toast(errorMessage(err), "error");
     } finally {
       setSaving(false);
@@ -229,22 +229,7 @@ export default function ProfileSetupPage() {
             ))}
         </div>
 
-        <div className="grid grid-cols-2 gap-4">
-          <Field label="Country">
-            <Input placeholder="Country" value={country} onChange={(e) => setCountry(e.target.value)} autoComplete="country-name" />
-          </Field>
-          <Field label="City">
-            <Input placeholder="City" value={city} onChange={(e) => setCity(e.target.value)} autoComplete="address-level2" />
-          </Field>
-        </div>
-
-        <Field label="Location">
-          <LocationInput value={location} onChange={onLocation} placeholder="Enter Location" />
-        </Field>
-
-        <Field label="Zipcode">
-          <Input placeholder="Enter" value={zipcode} onChange={(e) => setZipcode(e.target.value)} inputMode="numeric" autoComplete="postal-code" />
-        </Field>
+        <PlaceBlock value={place} onChange={patchPlace} errors={errors} countries={countries} idPrefix="profile" />
 
         <Button type="submit" variant="white" block loading={saving} disabled={uploading} className="mt-4">
           Save &amp; Continue

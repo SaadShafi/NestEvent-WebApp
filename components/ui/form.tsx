@@ -64,6 +64,7 @@ export const Input = forwardRef<HTMLInputElement, InputProps>(function Input(
       <input
         ref={ref}
         className={cn(inputBase, "h-13", left && "pl-12", right && "pr-12", invalid && "border-danger/60", className)}
+        aria-invalid={invalid || undefined}
         {...rest}
       />
       {right && (

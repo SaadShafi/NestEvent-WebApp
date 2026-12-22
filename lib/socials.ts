@@ -99,8 +99,17 @@ export function socialsFromApi(s: Partial<Record<SocialKey, string | null>> | nu
  */
 export function socialFieldErrors(err: unknown): SocialErrors {
   const out: SocialErrors = {};
-  const e = err as { code?: string; details?: unknown } | null;
-  if (!e || e.code !== "VALIDATION_ERROR" || !Array.isArray(e.details)) return out;
+  const e = err as { code?: string; details?: unknown; fields?: Record<string, string> } | null;
+  if (!e || e.code !== "VALIDATION_ERROR") return out;
+  // BUG-10: newer API builds send one friendly message per field path
+  if (e.fields && typeof e.fields === "object") {
+    for (const [path, msg] of Object.entries(e.fields)) {
+      const m = /^socials\.([a-z]+)$/i.exec(path);
+      if (m && isKey(m[1])) out[m[1]] = msg;
+    }
+    if (Object.keys(out).length) return out;
+  }
+  if (!Array.isArray(e.details)) return out;
   for (const d of e.details) {
     const text = typeof d === "string" ? d : typeof d === "object" && d ? String((d as { path?: string; message?: string }).path ?? (d as { message?: string }).message ?? "") : "";
     const m = /(?:^|\s)socials\.([a-z]+)/i.exec(text);

@@ -7,6 +7,8 @@ export interface GeoSuggestion {
   lng: number;
   city?: string;
   country?: string;
+  /** ISO 3166-1 alpha-2, upper case. */
+  countryCode?: string;
   zipcode?: string;
 }
 
@@ -23,15 +25,21 @@ function pickCity(a: Record<string, string> | undefined) {
   return a.city || a.town || a.village || a.municipality || a.county || a.state;
 }
 
-/** Search places via OpenStreetMap Nominatim (no API key). */
+/**
+ * Search places via OpenStreetMap Nominatim (no API key).
+ * `countryCode` limits results to one country; `cities` asks for settlements only (BUG-02 City field).
+ */
 export async function searchPlaces(
   query: string,
   signal?: AbortSignal,
+  opts: { countryCode?: string; cities?: boolean } = {},
 ): Promise<GeoSuggestion[]> {
   const q = query.trim();
   if (q.length < 2) return [];
   const url = new URL("https://nominatim.openstreetmap.org/search");
   url.searchParams.set("q", q);
+  if (opts.countryCode) url.searchParams.set("countrycodes", opts.countryCode.toLowerCase());
+  if (opts.cities) url.searchParams.set("featureType", "city");
   url.searchParams.set("format", "jsonv2");
   url.searchParams.set("addressdetails", "1");
   url.searchParams.set("limit", "6");
@@ -48,6 +56,7 @@ export async function searchPlaces(
     lng: Number(r.lon),
     city: pickCity(r.address),
     country: r.address?.country,
+    countryCode: r.address?.country_code?.toUpperCase(),
     zipcode: r.address?.postcode,
   }));
 }
@@ -73,6 +82,7 @@ export async function reverseGeocode(
     lng,
     city: pickCity(r.address),
     country: r.address?.country,
+    countryCode: r.address?.country_code?.toUpperCase(),
     zipcode: r.address?.postcode,
   };
 }
@@ -84,6 +94,7 @@ export function suggestionToLocation(s: GeoSuggestion): LocationValue {
     lng: s.lng,
     city: s.city,
     country: s.country,
+    countryCode: s.countryCode,
     zipcode: s.zipcode,
   };
 }

@@ -1,7 +1,8 @@
 "use client";
 
 /** Profile API glue shared by Onboarding → Profile Setup and Account → Edit Profile. */
-import { api, isApiError, uploadFile, type Dto } from "@/lib/api";
+import { api, apiFieldErrors, isApiError, uploadFile, type Dto } from "@/lib/api";
+import { locationPayload, mapFieldErrors } from "@/lib/place";
 import { setMe } from "@/lib/api/session";
 import { useNest } from "@/lib/store";
 import { buildSocialsPayload, type FormSocialKey } from "@/lib/socials";
@@ -62,24 +63,22 @@ export interface ProfileFields {
 
 /** PATCH /users/me with the form values; returns the updated profile (already in the store). */
 export async function saveProfile(me: Dto.MeDto | null, f: ProfileFields) {
-  const loc: Dto.LocationDto = {
-    address: f.location?.address || [f.city, f.country].filter(Boolean).join(", ") || undefined,
-    city: f.city.trim() || f.location?.city || undefined,
-    country: f.country.trim() || f.location?.country || undefined,
-    zipcode: f.zipcode.trim() || f.location?.zipcode || undefined,
-    lat: f.location?.lat,
-    lng: f.location?.lng,
-  };
-  const hasLoc = Object.values(loc).some((v) => v !== undefined && v !== "");
+  // BUG-02: Country and City are what the user sees in the form (required); nothing is filled in silently.
+  const loc = locationPayload(f);
   const body: Parameters<typeof api.users.updateMe>[0] = {
     bio: f.bio.trim(),
     // BUG-01: URL sets, null removes; links the form doesn't show (tiktok / website) are kept
     socials: buildSocialsPayload(f.socials, me?.socials),
-    ...(hasLoc ? { location: loc } : {}),
+    location: loc,
   };
   if (f.displayName.trim() !== (me?.displayName ?? "")) body.displayName = f.displayName.trim();
   if (f.avatar === "" && (me?.avatar || useNest.getState().user?.avatar)) body.avatar = "";
   const updated = await api.users.updateMe(body);
   setMe(updated);
   return updated;
+}
+
+/** API `error.fields` for the profile form: "location.city" → "city", "socials.x" stays. */
+export function profileFieldErrors(e: unknown): Record<string, string> {
+  return mapFieldErrors(apiFieldErrors(e));
 }
