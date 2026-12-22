@@ -167,6 +167,8 @@ export interface EventListQuery extends Page {
   lat?: number;
   lng?: number;
   radiusKm?: number;
+  /** Minimum distance in km (requires lat/lng). */
+  radiusMinKm?: number;
   organizationId?: string;
   tonight?: boolean;
   free?: boolean;

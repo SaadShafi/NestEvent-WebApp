@@ -69,7 +69,7 @@ const BROWSE = ["/dashboard", "/search"];
 export function AppShell({ children }: { children: ReactNode }) {
   const pathname = usePathname();
   const router = useRouter();
-  const { user, role, hydrated, notifications, markNotificationsRead, currentLocation, setCurrentLocation } = useNest();
+  const { user, role, hydrated, notifications, markNotificationsRead, currentLocation, currentGeo, setCurrentLocation } = useNest();
   const unreadCount = useNest((s) => s.unreadCount);
   const [notifOpen, setNotifOpen] = useState(false);
   const [notifLoading, setNotifLoading] = useState(false);
@@ -255,9 +255,9 @@ export function AppShell({ children }: { children: ReactNode }) {
               <div className="absolute right-0 top-[calc(100%+8px)] w-[min(380px,calc(100vw-32px))] rounded-[24px] border border-border bg-[#141414] p-4 shadow-2xl">
                 <p className="mb-3 text-sm font-medium text-text">Your location</p>
                 <LocationInput
-                  value={currentLocation ? { address: currentLocation } : null}
+                  value={currentLocation ? { address: currentLocation, ...currentGeo } : null}
                   onChange={(v) => {
-                    setCurrentLocation(v?.address ?? "");
+                    setCurrentLocation(v?.address ?? "", v?.lat != null && v?.lng != null ? { lat: v.lat, lng: v.lng } : null);
                     if (v) setLocOpen(false);
                   }}
                   placeholder="City, area or address"

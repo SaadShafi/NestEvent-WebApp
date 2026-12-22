@@ -48,6 +48,8 @@ export interface NestState {
   savedPosts: string[];
   likedPosts: string[];
   currentLocation: string;
+  /** Coordinates of the header location, when it was picked from suggestions (BUG-06 distance filter). */
+  currentGeo: { lat: number; lng: number } | null;
   notifications: { id: string; text: string; read: boolean; at: string; href?: string }[];
   // shopping
   cart: { eventId: string; lines: CartLine[]; answers?: CheckoutAnswers } | null;
@@ -102,7 +104,7 @@ export interface NestState {
   declineRequest: (personId: string) => void;
   toggleSave: (postId: string) => void;
   toggleLike: (postId: string) => void;
-  setCurrentLocation: (s: string) => void;
+  setCurrentLocation: (s: string, geo?: { lat: number; lng: number } | null) => void;
   markNotificationsRead: () => void;
 
   setCart: (eventId: string, lines: CartLine[]) => void;
@@ -159,6 +161,7 @@ export const useNest = create<NestState>()(
       savedPosts: [],
       likedPosts: [],
       currentLocation: "",
+      currentGeo: null,
       notifications: [],
       cart: null,
       addresses: [],
@@ -265,7 +268,7 @@ export const useNest = create<NestState>()(
             posts: s.posts.map((p) => (p.id === id ? { ...p, likes: p.likes + (liked ? -1 : 1) } : p)),
           };
         }),
-      setCurrentLocation: (currentLocation) => set({ currentLocation }),
+      setCurrentLocation: (currentLocation, geo) => set({ currentLocation, currentGeo: currentLocation ? (geo ?? null) : null }),
       markNotificationsRead: () =>
         set((s) => ({ notifications: s.notifications.map((n) => ({ ...n, read: true })) })),
 
