@@ -3,18 +3,33 @@
 import Image from "next/image";
 import { useRouter, useSearchParams } from "next/navigation";
 import { Suspense, useEffect, useState, type ReactNode } from "react";
-import { api, errorMessage, isApiError } from "@/lib/api";
+import { api, apiFieldErrors, errorMessage, isApiError } from "@/lib/api";
 import { loadMyOrganizations, loadTaxonomy } from "@/lib/api/session";
 import type { OrganizationDto, OrganizationInput } from "@/lib/api/types";
 import { useNest } from "@/lib/store";
 import { buildSocialsPayload, socialErrors, socialFieldErrors, socialsForCreate, type FormSocialKey } from "@/lib/socials";
 import type { LocationValue } from "@/lib/types";
-import { isEmail } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
 import { Chip, Field, Input, PhoneInput, Select, Textarea, Toggle } from "@/components/ui/form";
 import { FlowPage } from "@/components/shell/flow-layout";
 import { DisplayTitle, Spinner } from "@/components/ui/primitives";
-import { LocationInput } from "@/components/ui/location-input";
+import { PlaceBlock, useCountries, type PlaceValue } from "@/components/ui/place-fields";
+import { focusFirstError } from "@/lib/focus-error";
+import { locationPayload } from "@/lib/place";
+import {
+  ORG_BIO_MAX,
+  ORG_IMAGE_ACCEPT,
+  ORG_NAME_MAX,
+  clearOrgDraft,
+  imageFileError,
+  loadOrgDraft,
+  orgApiErrors,
+  orgFormErrors,
+  saveOrgDraft,
+  type OrgDraft,
+  type OrgErrors,
+  type OrgFormValues,
+} from "@/lib/org-form";
 import { MediaThumb, PhotoGuidelineTile, UploadZone } from "@/components/ui/uploader";
 import { useToast } from "@/components/ui/toast";
 import { IconInstagram, IconSnapchat, IconX, IconYoutube } from "@/components/ui/icons";
@@ -76,74 +91,90 @@ function OrganizationForm({ initial }: { initial: OrganizationDto | null }) {
   const setActiveOrg = useNest((s) => s.setActiveOrg);
   const orgTypes = useNest((s) => s.taxonomy.org_type);
   const orgCategories = useNest((s) => s.taxonomy.org_category);
+  const countries = useCountries();
   const editing = !!initial;
-  const phone0 = splitPhone(initial?.phone);
+  // BUG-07: "Skip" keeps a local draft of a new organization; it is restored here
+  const [draft] = useState<OrgDraft | null>(() => (initial ? null : loadOrgDraft()));
+  const phone0 = draft?.phone !== undefined ? { dial: draft.dial ?? "+1", number: draft.phone } : splitPhone(initial?.phone);
 
   useEffect(() => {
     void loadTaxonomy("org_type");
     void loadTaxonomy("org_category");
   }, []);
 
-  const [cover, setCover] = useState<string | undefined>(initial?.cover);
-  const [logo, setLogo] = useState<string | undefined>(initial?.logo);
-  const [name, setName] = useState(initial?.name ?? "");
-  const [type, setType] = useState(initial?.type ?? "");
-  const [description, setDescription] = useState(initial?.description ?? "");
-  const [categories, setCategories] = useState<string[]>(initial?.categories ?? []);
-  const [email, setEmail] = useState(initial?.email ?? "");
+  const [cover, setCover] = useState<string | undefined>(initial?.cover ?? draft?.cover);
+  const [logo, setLogo] = useState<string | undefined>(initial?.logo ?? draft?.logo);
+  const [name, setName] = useState(initial?.name ?? draft?.name ?? "");
+  const [type, setType] = useState(initial?.type ?? draft?.type ?? "");
+  const [description, setDescription] = useState(initial?.description ?? draft?.description ?? "");
+  const [categories, setCategories] = useState<string[]>(initial?.categories ?? draft?.categories ?? []);
+  const [email, setEmail] = useState(initial?.email ?? draft?.email ?? "");
   const [dial, setDial] = useState(phone0.dial);
   const [phone, setPhone] = useState(phone0.number);
-  const [social, setSocial] = useState<Record<SocialKey, { url: string; on: boolean }>>(() => socialState(initial));
-  const [socialRows, setSocialRows] = useState<SocialKey[]>(["instagram", "x", "youtube", "snapchat"]);
-  const [country, setCountry] = useState(initial?.location?.country ?? "");
-  const [city, setCity] = useState(initial?.location?.city ?? "");
-  const [location, setLocation] = useState<LocationValue | null>(
-    initial?.location?.address ? { ...initial.location, address: initial.location.address } : null,
+  const [social, setSocial] = useState<Record<SocialKey, { url: string; on: boolean }>>(
+    () => (draft?.socials as Record<SocialKey, { url: string; on: boolean }> | undefined) ?? socialState(initial),
   );
-  const [zipcode, setZipcode] = useState(initial?.location?.zipcode ?? "");
-  const [errors, setErrors] = useState<Record<string, string>>({});
+  const [socialRows, setSocialRows] = useState<SocialKey[]>(["instagram", "x", "youtube", "snapchat"]);
+  const [place, setPlace] = useState<PlaceValue>(() => {
+    const l = initial?.location;
+    if (l) return { country: l.country ?? "", city: l.city ?? "", zipcode: l.zipcode ?? "", location: l.address ? { ...l, address: l.address } : null };
+    return {
+      country: draft?.country ?? "",
+      city: draft?.city ?? "",
+      zipcode: draft?.zipcode ?? "",
+      location: (draft?.location as LocationValue | null | undefined) ?? null,
+    };
+  });
+  const [errors, setErrors] = useState<OrgErrors>({});
   const [busy, setBusy] = useState(false);
 
-  const toggleCategory = (c: string) => setCategories((cs) => (cs.includes(c) ? cs.filter((x) => x !== c) : [...cs, c]));
+  const clearError = (...keys: string[]) =>
+    setErrors((e) => {
+      if (!keys.some((k) => k in e)) return e;
+      const next = { ...e } as Record<string, string>;
+      for (const k of keys) delete next[k];
+      return next;
+    });
+  const patchPlace = (p: Partial<PlaceValue>) => {
+    setPlace((v) => ({ ...v, ...p }));
+    clearError(...Object.keys(p));
+  };
+  const toggleCategory = (c: string) => {
+    setCategories((cs) => (cs.includes(c) ? cs.filter((x) => x !== c) : [...cs, c]));
+    clearError("categories");
+  };
 
-  const onLocation = (v: LocationValue | null) => {
-    setLocation(v);
-    if (v) {
-      if (v.country) setCountry(v.country);
-      if (v.city) setCity(v.city);
-      if (v.zipcode) setZipcode(v.zipcode);
-    }
+  const values = (): OrgFormValues => ({ cover, logo, name, type, description, categories, email, phone, ...place });
+
+  const skip = () => {
+    const ok = saveOrgDraft({ ...values(), dial, socials: social });
+    toast(ok ? "Draft saved. You can finish your organization later." : "Couldn't save a draft in this browser", ok ? "success" : "error");
+    router.push("/dashboard");
   };
 
   const submit = async () => {
-    const errs: Record<string, string> = {};
-    if (!name.trim()) errs.name = "Organization name is required";
-    if (!type) errs.type = "Choose an organization type";
-    if (email && !isEmail(email)) errs.email = "Enter a valid email";
+    // BUG-07: every mandatory field is checked in one pass; focus goes to the first error
+    const errs: OrgErrors = orgFormErrors(values(), countries);
     for (const [k, msg] of Object.entries(socialErrors(social))) errs[`socials.${k}`] = msg!;
     setErrors(errs);
-    if (Object.keys(errs).length) return toast("Please fix the highlighted fields", "error");
+    if (Object.keys(errs).length) return focusFirstError();
 
     // BUG-01: on edit a cleared link is sent as null (remove); on create only filled links are sent
     const links = initial ? buildSocialsPayload(social, initial.socials) : socialsForCreate(social);
-    const address = location?.address ?? [city, country].filter(Boolean).join(", ");
     setBusy(true);
     try {
       const [logoUrl, coverUrl] = await Promise.all([toApiMedia(logo, "org_logo", "logo"), toApiMedia(cover, "org_cover", "cover")]);
       const body: OrganizationInput = {
         name: name.trim(),
         type,
-        description: description.trim() || undefined,
+        description: description.trim(),
         categories,
         logo: logoUrl,
         cover: coverUrl,
         email: email.trim() || undefined,
         phone: e164(dial, phone),
         socials: links,
-        location:
-          address || zipcode
-            ? { address: address || undefined, lat: location?.lat, lng: location?.lng, country: country || undefined, city: city || undefined, zipcode: zipcode || undefined }
-            : undefined,
+        location: { ...locationPayload(place), address: place.location?.address?.trim() ?? "", zipcode: place.zipcode.trim() },
       };
       if (initial) {
         await api.organizations.update(initial.id, body);
@@ -153,6 +184,7 @@ function OrganizationForm({ initial }: { initial: OrganizationDto | null }) {
         return;
       }
       const org = await api.organizations.create(body);
+      clearOrgDraft();
       // creating an organization makes the user a host
       api.users.setMode("host").catch(() => {});
       await loadMyOrganizations();
@@ -160,68 +192,98 @@ function OrganizationForm({ initial }: { initial: OrganizationDto | null }) {
       toast("Organization saved", "success");
       router.push(`/organizer/organization/${org.id}/team`);
     } catch (e) {
-      if (isApiError(e, "ORGANIZATION_NAME_TAKEN")) setErrors({ name: "An organization with this name already exists" });
-      else if (isApiError(e, "INVALID_TAXONOMY")) setErrors({ type: "Choose a type and categories from the list" });
-      else {
-        const linkErrs = socialFieldErrors(e);
-        if (Object.keys(linkErrs).length) {
-          setErrors(Object.fromEntries(Object.entries(linkErrs).map(([k, m]) => [`socials.${k}`, m!])));
-          return;
-        }
+      const fieldErrs: OrgErrors = { ...orgApiErrors(apiFieldErrors(e)) };
+      for (const [k, m] of Object.entries(socialFieldErrors(e))) fieldErrs[`socials.${k}`] ??= m;
+      if (isApiError(e, "ORGANIZATION_NAME_TAKEN")) fieldErrs.name = "An organization with this name already exists";
+      if (isApiError(e, "INVALID_TAXONOMY")) {
+        const d = (e.details ?? {}) as { type?: unknown; categories?: unknown };
+        if (d.type || !d.categories) fieldErrs.type = "Choose a type from the list";
+        if (d.categories) fieldErrs.categories = "Choose categories from the list";
       }
-      toast(errorMessage(e), "error");
+      if (Object.keys(fieldErrs).length) {
+        setErrors(fieldErrs);
+        focusFirstError();
+      } else toast(errorMessage(e), "error");
     } finally {
       setBusy(false);
     }
   };
 
+  const imageRejected = (field: "cover" | "logo") => (message: string) => setErrors((e) => ({ ...e, [field]: message }));
+
   return (
     <FlowPage title="Back" backHref={initial ? `/organizer/organization/${initial.id}/details` : "/organizer/events"} width="sm">
       <form
         className="flex flex-col gap-6"
+        noValidate
         onSubmit={(e) => {
           e.preventDefault();
           void submit();
         }}
       >
-        <DisplayTitle sub={editing ? "Update your organization profile." : "Start organization inside existing account."}>
-          {editing ? "Edit" : "Create"}
-          <br />
-          Organization
-        </DisplayTitle>
-
-        {cover ? (
-          <div className="relative h-[150px] overflow-hidden rounded-[28px] bg-surface">
-            <Image src={cover} alt="" fill sizes="520px" className="object-cover" unoptimized />
-            <button
-              type="button"
-              onClick={() => setCover(undefined)}
-              className="absolute bottom-3 right-3 rounded-full bg-black/70 px-3 py-1 text-xs font-medium text-text"
-            >
-              Remove cover
+        <div className="flex items-start justify-between gap-4">
+          <DisplayTitle sub={editing ? "Update your organization profile." : "Start organization inside existing account."}>
+            {editing ? "Edit" : "Create"}
+            <br />
+            Organization
+          </DisplayTitle>
+          {!editing && (
+            <button type="button" onClick={skip} className="mt-2 shrink-0 text-sm font-medium text-muted hover:text-text">
+              Skip
             </button>
-          </div>
-        ) : (
-          <UploadZone
-            multiple={false}
-            accept="image/*"
-            title="Upload Files"
-            subtitle="Upload profile Cover"
-            buttonLabel="Upload"
-            onUploaded={(files) => files[0] && setCover(files[0].url)}
-          />
-        )}
+          )}
+        </div>
+        {draft && !editing && <p className="-mt-3 text-xs text-muted">We restored the draft you saved earlier.</p>}
 
-        <Field label="Profile Picture">
-          <div className="flex items-center gap-3">
+        <Field error={errors.cover}>
+          <div data-field-error={errors.cover ? "true" : undefined}>
+            {cover ? (
+              <div className="relative h-[150px] overflow-hidden rounded-[28px] bg-surface">
+                <Image src={cover} alt="" fill sizes="520px" className="object-cover" unoptimized />
+                <button
+                  type="button"
+                  onClick={() => setCover(undefined)}
+                  className="absolute bottom-3 right-3 rounded-full bg-black/70 px-3 py-1 text-xs font-medium text-text"
+                >
+                  Remove cover
+                </button>
+              </div>
+            ) : (
+              <UploadZone
+                multiple={false}
+                accept={ORG_IMAGE_ACCEPT}
+                title="Upload Files"
+                subtitle="Upload profile Cover (JPG or PNG, max 10 MB)"
+                buttonLabel="Upload"
+                validate={imageFileError}
+                onRejected={imageRejected("cover")}
+                className={errors.cover ? "ring-1 ring-danger" : undefined}
+                onUploaded={(files) => {
+                  if (!files[0]) return;
+                  setCover(files[0].url);
+                  clearError("cover");
+                }}
+              />
+            )}
+          </div>
+        </Field>
+
+        <Field label="Profile Picture" error={errors.logo}>
+          <div className="flex items-center gap-3" data-field-error={errors.logo ? "true" : undefined}>
             {logo ? (
               <MediaThumb src={logo} size={90} onRemove={() => setLogo(undefined)} />
             ) : (
               <UploadZone
                 multiple={false}
-                accept="image/*"
-                className="!h-[90px] !w-[90px] !rounded-[18px] !p-0"
-                onUploaded={(files) => files[0] && setLogo(files[0].url)}
+                accept={ORG_IMAGE_ACCEPT}
+                validate={imageFileError}
+                onRejected={imageRejected("logo")}
+                className={`!h-[90px] !w-[90px] !rounded-[18px] !p-0 ${errors.logo ? "ring-1 ring-danger" : ""}`}
+                onUploaded={(files) => {
+                  if (!files[0]) return;
+                  setLogo(files[0].url);
+                  clearError("logo");
+                }}
               >
                 <span className="text-center text-[11px] leading-tight text-muted">
                   Upload
@@ -235,24 +297,46 @@ function OrganizationForm({ initial }: { initial: OrganizationDto | null }) {
         </Field>
 
         <Field label="Organization Name" error={errors.name}>
-          <Input value={name} onChange={(e) => setName(e.target.value)} placeholder="NightBloom" invalid={!!errors.name} />
+          <Input
+            value={name}
+            onChange={(e) => {
+              setName(e.target.value);
+              clearError("name");
+            }}
+            placeholder="NightBloom"
+            maxLength={ORG_NAME_MAX}
+            invalid={!!errors.name}
+          />
         </Field>
 
         <Field label="Organization Type" error={errors.type}>
           <Select
             value={type}
-            onChange={(e) => setType(e.target.value)}
+            onChange={(e) => {
+              setType(e.target.value);
+              clearError("type");
+            }}
             placeholder="Select type"
+            aria-invalid={!!errors.type || undefined}
             options={(orgTypes ?? []).map((t) => ({ value: t.key, label: t.label }))}
           />
         </Field>
 
-        <Field label="Description">
-          <Textarea value={description} onChange={(e) => setDescription(e.target.value)} max={200} placeholder="Brand Bio And Purpose" />
+        <Field label="Bio" error={errors.description}>
+          <Textarea
+            value={description}
+            onChange={(e) => {
+              setDescription(e.target.value);
+              clearError("description");
+            }}
+            max={ORG_BIO_MAX}
+            placeholder="Brand Bio And Purpose"
+            aria-invalid={!!errors.description || undefined}
+          />
         </Field>
 
-        <Field label="Categories">
-          <div className="flex flex-wrap gap-2">
+        <Field label="Categories" error={errors.categories}>
+          <div className="flex flex-wrap gap-2" role="group" aria-label="Categories" data-field-error={errors.categories ? "true" : undefined}>
             {(orgCategories ?? []).map((c) => (
               <Chip key={c.key} active={categories.includes(c.key)} removable onClick={() => toggleCategory(c.key)} size="md">
                 {c.label}
@@ -261,12 +345,31 @@ function OrganizationForm({ initial }: { initial: OrganizationDto | null }) {
           </div>
         </Field>
 
-        <Field label="Email Address" error={errors.email}>
-          <Input type="email" value={email} onChange={(e) => setEmail(e.target.value)} placeholder="Enter Your Email" invalid={!!errors.email} />
+        <Field label="Email Address (Optional)" error={errors.email}>
+          <Input
+            type="email"
+            value={email}
+            onChange={(e) => {
+              setEmail(e.target.value);
+              clearError("email");
+            }}
+            placeholder="Enter Your Email"
+            invalid={!!errors.email}
+          />
         </Field>
 
-        <Field label="Phone Number">
-          <PhoneInput value={phone} onChange={setPhone} dial={dial} onDialChange={setDial} />
+        <Field label="Phone Number (Optional)" error={errors.phone}>
+          <div data-field-error={errors.phone ? "true" : undefined}>
+            <PhoneInput
+              value={phone}
+              onChange={(v) => {
+                setPhone(v);
+                clearError("phone");
+              }}
+              dial={dial}
+              onDialChange={setDial}
+            />
+          </div>
         </Field>
 
         <Field
@@ -318,22 +421,7 @@ function OrganizationForm({ initial }: { initial: OrganizationDto | null }) {
           </div>
         </Field>
 
-        <div className="grid grid-cols-2 gap-3">
-          <Field label="Country">
-            <Input value={country} onChange={(e) => setCountry(e.target.value)} placeholder="Country" />
-          </Field>
-          <Field label="City">
-            <Input value={city} onChange={(e) => setCity(e.target.value)} placeholder="City" />
-          </Field>
-        </div>
-
-        <Field label="Location">
-          <LocationInput value={location} onChange={onLocation} placeholder="Enter Location" />
-        </Field>
-
-        <Field label="Zipcode">
-          <Input value={zipcode} onChange={(e) => setZipcode(e.target.value)} placeholder="Enter" />
-        </Field>
+        <PlaceBlock value={place} onChange={patchPlace} errors={errors} countries={countries} zipRequired idPrefix="org" />
 
         <Button type="submit" variant="white" size="md" block className="mt-2" loading={busy}>
           Save & Continue

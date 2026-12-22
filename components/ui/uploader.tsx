@@ -29,8 +29,14 @@ export function UploadZone({
   variant = "box",
   purpose,
   children,
+  validate,
+  onRejected,
 }: {
   onUploaded: (files: UploadedFile[]) => void;
+  /** Checked before anything is uploaded; return an error message to reject the file. */
+  validate?: (file: File) => string | undefined;
+  /** Receives the validation message (otherwise it is shown as a toast). */
+  onRejected?: (message: string) => void;
   /** Upload to the Nest API with this media purpose (presign → PUT → confirm). Omit to use the local /api/upload route. */
   purpose?: MediaPurpose;
   accept?: string;
@@ -51,6 +57,13 @@ export function UploadZone({
     async (list: FileList | File[]) => {
       const files = Array.from(list);
       if (!files.length) return;
+      const bad = validate && files.map(validate).find(Boolean);
+      if (bad) {
+        if (onRejected) onRejected(bad);
+        else toast(bad, "error");
+        if (inputRef.current) inputRef.current.value = "";
+        return;
+      }
       setBusy(true);
       try {
         const uploaded = purpose ? await uploadFilesTo(files, purpose) : await uploadFiles(files);
@@ -63,7 +76,7 @@ export function UploadZone({
         if (inputRef.current) inputRef.current.value = "";
       }
     },
-    [onUploaded, toast, purpose],
+    [onUploaded, toast, purpose, validate, onRejected],
   );
 
   return (
