@@ -24,7 +24,7 @@ import {
 import { EmptyState, Modal, PageTitle, Spinner } from "@/components/ui/primitives";
 import { useToast } from "@/components/ui/toast";
 import { api, errorMessage, isApiError, type Dto } from "@/lib/api";
-import { logout, setMe } from "@/lib/api/session";
+import { logout, organizerHome, setMe } from "@/lib/api/session";
 import { useNest } from "@/lib/store";
 import { BankAccountsPanel, WalletPanel } from "./_components/wallet-panels";
 import { AccountPanel, NotificationsPanel, PrivacyPanel, ReportsPanel, SessionsPanel } from "./_components/account-panels";
@@ -121,7 +121,7 @@ function Settings() {
     try {
       setMe(await api.users.setMode("host"), "organizer");
       toast("Organizer mode enabled", "success");
-      router.push("/organizer/events");
+      router.push(await organizerHome());
     } catch (e) {
       toast(errorMessage(e), "error");
     } finally {

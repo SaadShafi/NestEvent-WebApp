@@ -10,7 +10,7 @@ import { Spinner } from "@/components/ui/primitives";
 import { IconCheckCircle } from "@/components/ui/icons";
 import { useToast } from "@/components/ui/toast";
 import { api, errorMessage } from "@/lib/api";
-import { setMe } from "@/lib/api/session";
+import { organizerHome, setMe } from "@/lib/api/session";
 import { useNest } from "@/lib/store";
 import type { Role } from "@/lib/types";
 import { cn } from "@/lib/utils";
@@ -58,7 +58,7 @@ export default function RolePage() {
       // same account, guest ↔ host mode
       setMe(await api.users.setMode(role === "organizer" ? "host" : "guest"), role);
       setRole(role);
-      router.push("/dashboard");
+      router.push(role === "organizer" ? await organizerHome() : "/dashboard");
     } catch (e) {
       toast(errorMessage(e), "error");
     } finally {

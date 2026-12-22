@@ -11,7 +11,7 @@ import { IconAppleLogo, IconGoogleLogo } from "@/components/ui/icons";
 import { useToast } from "@/components/ui/toast";
 import { takeNext } from "@/lib/auth-next";
 import { api, deviceId, errorMessage, isApiError, type Dto } from "@/lib/api";
-import { applyAuthResult, login, type NextStep } from "@/lib/api/session";
+import { applyAuthResult, login, organizerHome, type NextStep } from "@/lib/api/session";
 import { useNest } from "@/lib/store";
 import { isEmail } from "@/lib/utils";
 import { devCodeOf } from "../_components/auth-flow";
@@ -44,8 +44,10 @@ export default function SignInPage() {
       return;
     }
     toast("Welcome back!", "success");
+    if (step !== "done") return router.push("/onboarding/interests");
     const next = takeNext();
-    router.push(step === "done" ? (next ?? "/dashboard") : "/onboarding/interests");
+    if (next) return router.push(next);
+    void (useNest.getState().role === "organizer" ? organizerHome() : Promise.resolve("/dashboard")).then((to) => router.push(to));
   };
 
   const submit = async (e: FormEvent) => {
