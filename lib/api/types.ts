@@ -863,6 +863,17 @@ export interface CreatePostInput {
   categories?: string[];
   visibility?: "public" | "followers";
   eventId?: ID;
+  /** BUG-03: "Create verified event post"; requires eventId (400 EVENT_REQUIRED). */
+  verified?: boolean;
+}
+/** GET /posts/verified-events (BUG-03). */
+export interface VerifiedPostEventDto {
+  eventId: ID;
+  title: string;
+  cover?: string;
+  startAt?: string;
+  endAt?: string;
+  postableUntil: string;
 }
 export interface CommentDto {
   id: ID;

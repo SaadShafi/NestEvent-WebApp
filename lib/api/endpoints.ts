@@ -428,6 +428,8 @@ export const social = {
   userPosts: (userId: string, q?: Page) => http.list<T.PostDto>(`/users/${e(userId)}/posts`, q),
   orgPosts: (orgId: string, q?: Page) => http.list<T.PostDto>(`/organizations/${e(orgId)}/posts`, q),
   createPost: (b: T.CreatePostInput) => http.post<T.PostDto>("/posts", b),
+  /** BUG-03: events I can make a verified event post about; empty = disable "Create verified event post". */
+  verifiedEvents: () => http.get<T.VerifiedPostEventDto[]>("/posts/verified-events"),
   post: (id: string) => http.get<T.PostDto>(`/posts/${e(id)}`),
   updatePost: (id: string, b: { caption?: string; location?: string; visibility?: "public" | "followers"; hashtags?: string[] }) =>
     http.patch<T.PostDto>(`/posts/${e(id)}`, b),

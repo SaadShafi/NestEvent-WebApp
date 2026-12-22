@@ -6,20 +6,20 @@ import { Suspense, useEffect, useMemo, useRef, useState } from "react";
 import { FlowPage } from "@/components/shell/flow-layout";
 import { Button } from "@/components/ui/button";
 import { EventCard } from "@/components/ui/event-card";
-import { Select, Toggle } from "@/components/ui/form";
+import { Toggle } from "@/components/ui/form";
 import { IconClose, IconEdit, IconPlus, IconUser } from "@/components/ui/icons";
 import { LocationInput } from "@/components/ui/location-input";
 import { Avatar, DisplayTitle, Spinner } from "@/components/ui/primitives";
 import { useToast } from "@/components/ui/toast";
 import { MediaThumb, UploadZone, type UploadedFile } from "@/components/ui/uploader";
-import { api, errorMessage, type Dto } from "@/lib/api";
+import { api, errorMessage, isApiError, type Dto } from "@/lib/api";
 import { eventFromApi } from "@/lib/api/mappers";
 import { useNest } from "@/lib/store";
 import type { LocationValue } from "@/lib/types";
 import { uploadFilesTo } from "@/lib/utils";
+import { eligibleEventId, verifiedPostFields } from "@/lib/verified-post";
 import { ingestPosts, parseHashtags } from "@/app/(app)/social/_components/social-api";
 
-type TicketEvent = { id: string; title: string; startAt?: string };
 type Tagged = { id: string; name: string; avatar?: string };
 const userName = (u: Dto.PublicUserDto) => u.displayName || [u.firstName, u.lastName].filter(Boolean).join(" ") || "Nest user";
 
@@ -39,7 +39,10 @@ function CreatePost() {
   const user = useNest((s) => s.user);
   const events = useNest((s) => s.events);
 
-  const [step, setStep] = useState<1 | 2>(1);
+  // BUG-03: a verified event post starts by picking the event; the media screen comes after.
+  const [step, setStep] = useState<"event" | "media" | "details">(verified ? "event" : "media");
+  // the URL can switch between a verified and a normal post while this page stays mounted
+  const view = !verified && step === "event" ? "media" : step;
   const [media, setMedia] = useState<UploadedFile[]>([]);
   const [caption, setCaption] = useState("");
   const [location, setLocation] = useState<LocationValue | null>(null);
@@ -52,33 +55,27 @@ function CreatePost() {
   const [tagResults, setTagResults] = useState<{ q: string; list: Tagged[] }>({ q: "", list: [] });
   const moreRef = useRef<HTMLInputElement>(null);
 
-  // Verified event post: events the user holds a ticket / RSVP for (GET /tickets/me).
-  const [ticketEvents, setTicketEvents] = useState<TicketEvent[] | null>(null);
+  // BUG-03: events the user may post about (GET /posts/verified-events: ticket / RSVP, inside the post window).
+  const [eligible, setEligible] = useState<Dto.VerifiedPostEventDto[] | null>(null);
+  const [eligibleError, setEligibleError] = useState(false);
   useEffect(() => {
-    if (!verified) return;
+    if (!verified || !user) return;
     let cancelled = false;
-    api.tickets
-      .mine({ scope: "all", limit: 100 })
-      .then((res) => {
+    api.social
+      .verifiedEvents()
+      .then((list) => !cancelled && setEligible(list))
+      .catch(() => {
         if (cancelled) return;
-        const seen = new Map<string, TicketEvent>();
-        for (const t of res.data) {
-          if (["refunded", "cancelled", "void"].includes(t.status) || seen.has(t.eventId)) continue;
-          seen.set(t.eventId, { id: t.eventId, title: t.event?.title ?? "Event", startAt: t.event?.startAt });
-        }
-        setTicketEvents([...seen.values()].sort((a, b) => (b.startAt ?? "").localeCompare(a.startAt ?? "")));
-      })
-      .catch((e) => {
-        if (cancelled) return;
-        setTicketEvents([]);
-        toast(errorMessage(e), "error");
+        setEligible([]);
+        setEligibleError(true);
       });
     return () => {
       cancelled = true;
     };
-  }, [verified, toast]);
+  }, [verified, user]);
 
-  const chosenId = eventId || (verified ? ticketEvents?.[0]?.id ?? "" : "");
+  // only an event from the eligible list can be attached
+  const chosenId = verified ? eligibleEventId(eligible, eventId) : "";
   const chosenEvent = useMemo(() => events.find((e) => e.id === chosenId), [events, chosenId]);
   useEffect(() => {
     if (!chosenId || chosenEvent) return;
@@ -127,8 +124,9 @@ function CreatePost() {
       toast("Add at least one photo or video", "error");
       return;
     }
-    if (verified && !chosenId) {
-      toast("Select an event you have a ticket for", "error");
+    const kind = verifiedPostFields(verified, chosenId);
+    if (!kind) {
+      setStep("event");
       return;
     }
     const text = caption.trim();
@@ -142,18 +140,101 @@ function CreatePost() {
         hashtags: parseHashtags(text),
         taggedUserIds: tagged.length ? tagged.map((t) => t.id) : undefined,
         visibility: isPublic ? "public" : "followers",
-        eventId: verified ? chosenId : undefined,
+        ...kind,
       });
       ingestPosts([created]);
       // Figma "Post successfully!"
       router.push(`/social/posted?id=${created.id}`);
     } catch (e) {
-      toast(errorMessage(e), "error");
       setPosting(false);
+      if (isApiError(e, "TICKET_REQUIRED") || isApiError(e, "POST_WINDOW_CLOSED") || isApiError(e, "EVENT_REQUIRED")) {
+        // the list may be stale (ticket refunded, window closed): reload it and go back to the picker
+        setEventId("");
+        setEligible(null);
+        api.social.verifiedEvents().then(setEligible, () => setEligible([]));
+        setStep("event");
+        toast(
+          isApiError(e, "POST_WINDOW_CLOSED")
+            ? "Posts about this event are closed. Pick another event."
+            : "You need a ticket or RSVP for this event to post about it.",
+          "error",
+        );
+        return;
+      }
+      toast(errorMessage(e), "error");
     }
   };
 
-  if (step === 1) {
+  if (verified && view === "event") {
+    return (
+      <FlowPage title="Back" backHref="/social" width="lg">
+        <DisplayTitle sub="Pick the event you went to. Only events you hold a ticket or RSVP for are listed.">Verified Event Post</DisplayTitle>
+        <div className="mt-8">
+          {eligible === null ? (
+            <div className="grid place-items-center py-16">
+              <Spinner />
+            </div>
+          ) : eligible.length === 0 ? (
+            <div className="flex flex-col items-center gap-4 rounded-[24px] bg-surface-2 px-6 py-12 text-center">
+              <p className="text-[17px] font-semibold text-text">{eligibleError ? "We couldn't load your events" : "No events to post about yet"}</p>
+              <p className="max-w-[420px] text-sm text-muted">
+                {eligibleError
+                  ? "Check your connection and try again."
+                  : "A verified event post needs a ticket or RSVP for the event. Get one, then come back after the event starts."}
+              </p>
+              <div className="flex gap-3">
+                <Button href="/search" variant="white">
+                  Find events
+                </Button>
+                <Button href="/social/create-post" variant="ghost">
+                  Create a normal post
+                </Button>
+              </div>
+            </div>
+          ) : (
+            <ul className="flex flex-col gap-3" role="radiogroup" aria-label="Event">
+              {eligible.map((ev) => {
+                const on = ev.eventId === chosenId;
+                return (
+                  <li key={ev.eventId}>
+                    <button
+                      type="button"
+                      role="radio"
+                      aria-checked={on}
+                      onClick={() => setEventId(ev.eventId)}
+                      className={`flex w-full items-center gap-4 rounded-[20px] p-3 text-left transition ${on ? "bg-accent/15 ring-2 ring-accent" : "bg-surface hover:bg-surface-3"}`}
+                    >
+                      <span className="relative h-16 w-16 shrink-0 overflow-hidden rounded-[14px] bg-surface-3">
+                        {ev.cover && <Image src={ev.cover} alt="" fill sizes="64px" className="object-cover" unoptimized />}
+                      </span>
+                      <span className="flex min-w-0 flex-1 flex-col">
+                        <span className="truncate text-[15px] font-semibold text-text">{ev.title}</span>
+                        {ev.startAt && (
+                          <span className="text-xs text-muted">
+                            {new Date(ev.startAt).toLocaleDateString("en-US", { weekday: "short", month: "short", day: "numeric", year: "numeric" })}
+                          </span>
+                        )}
+                        <span className="text-[11px] text-dim">
+                          Post until {new Date(ev.postableUntil).toLocaleDateString("en-US", { month: "short", day: "numeric" })}
+                        </span>
+                      </span>
+                    </button>
+                  </li>
+                );
+              })}
+            </ul>
+          )}
+        </div>
+        {!!eligible?.length && (
+          <Button variant="white" block size="lg" className="mt-10" disabled={!chosenId} onClick={() => setStep("media")}>
+            Continue
+          </Button>
+        )}
+      </FlowPage>
+    );
+  }
+
+  if (view === "media") {
     return (
       <FlowPage title="Back" backHref="/social" width="lg">
         <DisplayTitle sub="reader will be distracted by the readable content">Create Post</DisplayTitle>
@@ -175,7 +256,7 @@ function CreatePost() {
             ))}
           </div>
         )}
-        <Button variant="white" block size="lg" className="mt-10" disabled={media.length === 0} onClick={() => setStep(2)}>
+        <Button variant="white" block size="lg" className="mt-10" disabled={media.length === 0} onClick={() => setStep("details")}>
           Continue
         </Button>
       </FlowPage>
@@ -248,19 +329,12 @@ function CreatePost() {
 
       {verified && (
         <div className="mt-6 flex flex-col gap-3">
-          <p className="text-sm font-medium text-text">Attach event</p>
-          {ticketEvents === null ? (
-            <Spinner />
-          ) : ticketEvents.length === 0 ? (
-            <p className="text-sm text-muted">Get a ticket or RSVP to an event to share a verified event post.</p>
-          ) : (
-            <Select
-              value={chosenId}
-              onChange={(e) => setEventId(e.target.value)}
-              placeholder="Select an event"
-              options={ticketEvents.map((e) => ({ value: e.id, label: e.title }))}
-            />
-          )}
+          <div className="flex items-center justify-between">
+            <p className="text-sm font-medium text-text">Event</p>
+            <button type="button" onClick={() => setStep("event")} className="text-[13px] text-text hover:text-accent">
+              Change
+            </button>
+          </div>
           {chosenEvent && (
             <div className="mt-2">
               <EventCard event={chosenEvent} />
