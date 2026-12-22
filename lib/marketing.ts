@@ -57,6 +57,26 @@ export function applyPromo(
 
 export const TRACKING_SOURCES: TrackingSource[] = ["Instagram", "TikTok", "Snapchat", "Share", "Community", "Email", "Message", "Link", "Other"];
 
+/** Where a tracking link is shared (API `channel`, reporting only). */
+export type TrackingChannel = "instagram" | "tiktok" | "snapchat" | "facebook" | "x" | "youtube" | "email" | "sms" | "website" | "influencer" | "qr" | "other";
+
+export const TRACKING_CHANNELS: { value: TrackingChannel; label: string }[] = [
+  { value: "instagram", label: "Instagram" },
+  { value: "tiktok", label: "TikTok" },
+  { value: "snapchat", label: "Snapchat" },
+  { value: "facebook", label: "Facebook" },
+  { value: "x", label: "X" },
+  { value: "youtube", label: "YouTube" },
+  { value: "email", label: "Email" },
+  { value: "sms", label: "SMS" },
+  { value: "website", label: "Website" },
+  { value: "influencer", label: "Influencer" },
+  { value: "qr", label: "QR Code" },
+  { value: "other", label: "Other" },
+];
+
+export const channelLabel = (c?: string | null) => TRACKING_CHANNELS.find((x) => x.value === c)?.label ?? "Other";
+
 export function trackingUrl(eventId: string, name: string) {
   const slug = name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") || "link";
   return `https://nest.app/e/${eventId}?ref=${slug}`;

@@ -5,21 +5,58 @@ import { useRouter, useSearchParams } from "next/navigation";
 import { Suspense, useEffect, useState, type ReactNode } from "react";
 import { Button } from "@/components/ui/button";
 import { Field, PasswordInput } from "@/components/ui/form";
-import { IconCard, IconChevronDown, IconDoc, IconLock, IconMail, IconMessage, IconTeam, IconTrash, IconWallet } from "@/components/ui/icons";
+import {
+  IconBell,
+  IconBookmark,
+  IconCard,
+  IconChevronDown,
+  IconDoc,
+  IconKey,
+  IconLock,
+  IconMail,
+  IconMessage,
+  IconTeam,
+  IconTrash,
+  IconUserLock,
+  IconWallet,
+  IconWarn,
+} from "@/components/ui/icons";
 import { EmptyState, Modal, PageTitle, Spinner } from "@/components/ui/primitives";
 import { useToast } from "@/components/ui/toast";
 import { api, errorMessage, isApiError, type Dto } from "@/lib/api";
 import { logout, setMe } from "@/lib/api/session";
 import { useNest } from "@/lib/store";
 import { BankAccountsPanel, WalletPanel } from "./_components/wallet-panels";
+import { AccountPanel, NotificationsPanel, PrivacyPanel, ReportsPanel, SessionsPanel } from "./_components/account-panels";
 import { cn, strongPassword } from "@/lib/utils";
 
-type Tab = "password" | "terms" | "bank" | "wallet" | "privacy" | "faq" | "support" | "delete";
-const TAB_VALUES: Tab[] = ["password", "terms", "bank", "wallet", "privacy", "faq", "support", "delete"];
+type Tab =
+  | "password"
+  | "account"
+  | "notifications"
+  | "safety"
+  | "sessions"
+  | "saved"
+  | "reports"
+  | "terms"
+  | "bank"
+  | "wallet"
+  | "privacy"
+  | "faq"
+  | "support"
+  | "delete";
+const TAB_VALUES: Tab[] = ["password", "account", "notifications", "safety", "sessions", "reports", "terms", "bank", "wallet", "privacy", "faq", "support", "delete"];
 
-// Figma order; Bank Accounts + Wallet are organizer-only panels.
-const ITEMS: { value: Tab; label: string; icon: ReactNode; organizer?: boolean }[] = [
+// Figma order (account items after Change Password); Bank Accounts + Wallet are organizer-only panels.
+// `href` items open their own page instead of a panel.
+const ITEMS: { value: Tab; label: string; icon: ReactNode; organizer?: boolean; href?: string }[] = [
   { value: "password", label: "Change Password", icon: <IconLock size={16} /> },
+  { value: "account", label: "Email & Phone", icon: <IconMail size={16} /> },
+  { value: "notifications", label: "Notifications", icon: <IconBell size={16} /> },
+  { value: "safety", label: "Privacy & Blocked Users", icon: <IconUserLock size={16} /> },
+  { value: "sessions", label: "Active Sessions", icon: <IconKey size={16} /> },
+  { value: "saved", label: "Saved", icon: <IconBookmark size={16} />, href: "/account/saved" },
+  { value: "reports", label: "My Reports", icon: <IconWarn size={16} /> },
   { value: "terms", label: "Terms & Conditions", icon: <IconDoc size={16} /> },
   { value: "bank", label: "Bank Accounts", icon: <IconCard size={16} />, organizer: true },
   { value: "wallet", label: "Wallet", icon: <IconWallet size={16} />, organizer: true },
@@ -105,7 +142,7 @@ function Settings() {
               <button
                 key={it.value}
                 type="button"
-                onClick={() => setTab(it.value)}
+                onClick={() => (it.href ? router.push(it.href) : setTab(it.value))}
                 className={cn(
                   "flex h-[62px] items-center gap-3 rounded-[14px] px-6 text-[14px] font-medium transition",
                   active ? "bg-accent-gradient text-white shadow-[0_8px_24px_rgba(255,106,0,0.25)]" : "bg-[#141414] text-text hover:bg-surface",
@@ -150,6 +187,11 @@ function Settings() {
 
         <div className="min-w-0 self-start rounded-[32px] bg-surface p-4 sm:p-6">
           {tab === "password" && <ChangePassword />}
+          {tab === "account" && <AccountPanel />}
+          {tab === "notifications" && <NotificationsPanel />}
+          {tab === "safety" && <PrivacyPanel />}
+          {tab === "sessions" && <SessionsPanel />}
+          {tab === "reports" && <ReportsPanel />}
           {tab === "terms" && <TextPanel kind="terms" title="Terms and Conditions" />}
           {tab === "bank" && <BankAccountsPanel />}
           {tab === "wallet" && <WalletPanel />}

@@ -6,13 +6,15 @@ import { useState, type FormEvent } from "react";
 import { AuthCard, AuthSplit } from "@/components/shell/auth-layout";
 import { Button } from "@/components/ui/button";
 import { Checkbox, Field, Input, PasswordInput } from "@/components/ui/form";
+import { Modal } from "@/components/ui/primitives";
 import { IconAppleLogo, IconGoogleLogo } from "@/components/ui/icons";
 import { useToast } from "@/components/ui/toast";
 import { takeNext } from "@/lib/auth-next";
-import { errorMessage, isApiError } from "@/lib/api";
-import { login, type NextStep } from "@/lib/api/session";
+import { api, deviceId, errorMessage, isApiError, type Dto } from "@/lib/api";
+import { applyAuthResult, login, type NextStep } from "@/lib/api/session";
 import { useNest } from "@/lib/store";
 import { isEmail } from "@/lib/utils";
+import { devCodeOf } from "../_components/auth-flow";
 
 export default function SignInPage() {
   const router = useRouter();
@@ -24,6 +26,8 @@ export default function SignInPage() {
   const [remember, setRemember] = useState(true);
   const [errors, setErrors] = useState<{ email?: string; password?: string }>({});
   const [busy, setBusy] = useState(false);
+  /** 403 ACCOUNT_PENDING_DELETION (or the "keep my account" link): offer to cancel the deletion. */
+  const [pendingDeletion, setPendingDeletion] = useState<{ scheduledFor?: string; withPassword: boolean } | null>(null);
 
   const finish = (step: NextStep, addr: string) => {
     if (step === "verify-email") {
@@ -57,7 +61,10 @@ export default function SignInPage() {
       finish(await login(email.trim(), password, role), email.trim());
     } catch (err) {
       if (isApiError(err, "INVALID_CREDENTIALS")) setErrors({ password: "Incorrect email or password" });
-      else if (isApiError(err, "ACCOUNT_PENDING_DELETION")) toast("This account is scheduled for deletion. Sign in again from the app to cancel it.", "error");
+      else if (isApiError(err, "ACCOUNT_PENDING_DELETION")) {
+        const d = err.details as { scheduledFor?: string } | undefined;
+        setPendingDeletion({ scheduledFor: d?.scheduledFor, withPassword: true });
+      }
       else toast(errorMessage(err), "error");
     } finally {
       setBusy(false);
@@ -123,8 +130,172 @@ export default function SignInPage() {
               Sign Up Now
             </Link>
           </p>
+          <button
+            type="button"
+            onClick={() => setPendingDeletion({ withPassword: false })}
+            className="-mt-2 text-center text-xs text-dim hover:text-text"
+          >
+            Account scheduled for deletion? Keep it
+          </button>
         </form>
+        {pendingDeletion && (
+          <CancelDeletionModal
+            email={email.trim()}
+            password={pendingDeletion.withPassword ? password : ""}
+            scheduledFor={pendingDeletion.scheduledFor}
+            onClose={() => setPendingDeletion(null)}
+            onRestored={(res, addr) => {
+              setPendingDeletion(null);
+              toast("Your account deletion was cancelled", "success");
+              finish(applyAuthResult(res, role), addr);
+            }}
+          />
+        )}
       </AuthCard>
     </AuthSplit>
+  );
+}
+
+/**
+ * POST /auth/account/deletion/cancel. Password accounts confirm with the password they just typed;
+ * passwordless (Google / Apple / phone) accounts get an emailed code first (…/cancel/send-code).
+ */
+function CancelDeletionModal({
+  email: initialEmail,
+  password,
+  scheduledFor,
+  onClose,
+  onRestored,
+}: {
+  email: string;
+  password: string;
+  scheduledFor?: string;
+  onClose: () => void;
+  onRestored: (res: Dto.AuthResultDto, email: string) => void;
+}) {
+  const toast = useToast();
+  const [mode, setMode] = useState<"password" | "code">(password ? "password" : "code");
+  const [email, setEmail] = useState(initialEmail);
+  const [codeSent, setCodeSent] = useState(false);
+  const [code, setCode] = useState("");
+  const [err, setErr] = useState<string>();
+  const [busy, setBusy] = useState(false);
+  const when = scheduledFor ? new Date(scheduledFor).toLocaleDateString(undefined, { month: "short", day: "numeric", year: "numeric" }) : null;
+
+  const done = (res: Dto.AuthResultDto) => {
+    if (!res.tokens) {
+      // restored, but a suspension still applies: no session is issued
+      toast("Deletion cancelled, but this account is suspended", "error");
+      onClose();
+      return;
+    }
+    onRestored(res, email.trim());
+  };
+
+  const fail = (e: unknown) => {
+    if (isApiError(e, "INVALID_CREDENTIALS")) setErr(mode === "password" ? "Incorrect email or password" : "That code is incorrect");
+    else if (isApiError(e, "OTP_INVALID")) setErr("That code is incorrect");
+    else if (isApiError(e, "OTP_EXPIRED")) setErr("This code has expired. Send a new one.");
+    else if (isApiError(e, "NOT_PENDING_DELETION")) setErr("This account isn't scheduled for deletion. Sign in normally.");
+    else setErr(errorMessage(e));
+  };
+
+  const keepWithPassword = async () => {
+    setErr(undefined);
+    setBusy(true);
+    try {
+      done(await api.auth.cancelDeletion({ email: email.trim(), password, deviceId: deviceId() }));
+    } catch (e) {
+      fail(e);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const sendCode = async () => {
+    if (!isEmail(email.trim())) return setErr("Enter a valid email address");
+    setErr(undefined);
+    setBusy(true);
+    try {
+      const res = await api.auth.sendDeletionCancelCode({ email: email.trim() });
+      setCodeSent(true);
+      setCode("");
+      const dev = devCodeOf(res);
+      toast(dev ? `Code sent (dev code: ${dev})` : `If ${email.trim()} is scheduled for deletion, we sent it a code`, "info");
+    } catch (e) {
+      fail(e);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const keepWithCode = async () => {
+    if (!/^\d{4}$/.test(code)) return setErr("Enter the 4-digit code");
+    setErr(undefined);
+    setBusy(true);
+    try {
+      done(await api.auth.cancelDeletion({ email: email.trim(), code, deviceId: deviceId() }));
+    } catch (e) {
+      fail(e);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <Modal open onClose={onClose} title="Keep your account?">
+      <p className="text-sm text-muted">
+        {when ? `This account is scheduled for deletion on ${when}.` : "If your account is scheduled for deletion, you can cancel it during the grace period."}{" "}
+        Cancel the deletion to keep your profile, tickets and posts.
+      </p>
+      {mode === "password" ? (
+        <div className="mt-6 flex flex-col gap-3">
+          {err && <p className="text-xs text-danger">{err}</p>}
+          <Button variant="white" block onClick={keepWithPassword} loading={busy}>
+            Cancel deletion &amp; sign in
+          </Button>
+          <Button variant="ghost" block onClick={onClose}>
+            Not now
+          </Button>
+        </div>
+      ) : (
+        <div className="mt-5 flex flex-col gap-4">
+          <Field label="Email Address" error={!codeSent ? err : undefined}>
+            <Input type="email" value={email} onChange={(e) => setEmail(e.target.value)} placeholder="Enter Your Email" disabled={codeSent} className="bg-[#141414]" />
+          </Field>
+          {codeSent && (
+            <Field label="Verification code" error={err}>
+              <Input
+                value={code}
+                onChange={(e) => setCode(e.target.value.replace(/\D/g, "").slice(0, 4))}
+                inputMode="numeric"
+                autoComplete="one-time-code"
+                placeholder="0000"
+                className="bg-[#141414] tracking-[0.4em]"
+              />
+            </Field>
+          )}
+          <Button variant="white" block onClick={codeSent ? keepWithCode : sendCode} loading={busy}>
+            {codeSent ? "Cancel deletion & sign in" : "Send code"}
+          </Button>
+          {codeSent && (
+            <button type="button" onClick={sendCode} disabled={busy} className="text-center text-[13px] font-medium text-accent hover:underline disabled:opacity-50">
+              Resend code
+            </button>
+          )}
+        </div>
+      )}
+      {mode === "password" ? (
+        <button type="button" onClick={() => setMode("code")} className="mt-4 block w-full text-center text-[13px] text-muted hover:text-text">
+          Signed up with Google, Apple or phone? Use an email code
+        </button>
+      ) : (
+        password && (
+          <button type="button" onClick={() => setMode("password")} className="mt-4 block w-full text-center text-[13px] text-muted hover:text-text">
+            Use my password instead
+          </button>
+        )
+      )}
+    </Modal>
   );
 }

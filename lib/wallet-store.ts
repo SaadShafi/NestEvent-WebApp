@@ -6,7 +6,7 @@
  */
 import { useCallback, useEffect, useState } from "react";
 import { api, fromCents } from "./api";
-import type { DepositDto, WalletDto, WalletTransactionDto, WithdrawalDto } from "./api/types";
+import type { DepositDto, StripeBalanceDto, StripePayoutDto, WalletDto, WalletTransactionDto, WithdrawalDto } from "./api/types";
 import { useNest } from "./store";
 
 /* ------------------------------------------------------------------ */
@@ -28,6 +28,8 @@ export interface WalletTransaction {
   muted?: boolean;
   /** Pending withdrawal the owner may still cancel. */
   withdrawalId?: string;
+  /** Withdrawal / deposit request behind the row (opens its detail with status history). */
+  detail?: { kind: "withdrawal" | "deposit"; id: string };
 }
 
 export type CardBrand = "mastercard" | "visa" | "paypal" | "stripe" | "applepay" | "googlepay";
@@ -77,7 +79,7 @@ export function loadWalletTxLabels() {
 
 const humanize = (s: string) => s.replace(/[._]/g, " ").replace(/^\w/, (c) => c.toUpperCase());
 
-const WITHDRAWAL_STATUS: Record<WithdrawalDto["status"], string> = {
+export const WITHDRAWAL_STATUS: Record<WithdrawalDto["status"], string> = {
   pending: "Waiting for approval",
   on_hold: "On hold",
   processing: "Processing",
@@ -88,7 +90,7 @@ const WITHDRAWAL_STATUS: Record<WithdrawalDto["status"], string> = {
   failed: "Failed",
 };
 
-const DEPOSIT_STATUS: Record<DepositDto["status"], string> = {
+export const DEPOSIT_STATUS: Record<DepositDto["status"], string> = {
   payment_pending: "Waiting for card payment",
   pending_review: "Waiting for Nest Finance review",
   approved: "Approved",
@@ -120,6 +122,7 @@ export function txFromApi(t: WalletTransactionDto, labels: Record<string, string
     amount: fromCents(t.amount),
     at: t.createdAt,
     status: "completed",
+    detail: t.refId && (t.refType === "withdrawal" || t.refType === "deposit") ? { kind: t.refType, id: t.refId } : undefined,
   };
 }
 
@@ -135,6 +138,7 @@ export function withdrawalRow(w: WithdrawalDto): WalletTransaction {
     status: open ? "pending" : "completed",
     muted: !open,
     withdrawalId: w.status === "pending" ? w.id : undefined,
+    detail: { kind: "withdrawal", id: w.id },
   };
 }
 
@@ -148,6 +152,7 @@ export function depositRow(d: DepositDto): WalletTransaction {
     at: d.createdAt,
     status: open ? "pending" : "completed",
     muted: !open,
+    detail: { kind: "deposit", id: d.id },
   };
 }
 
@@ -216,6 +221,81 @@ export function useOrgWallet(orgId: string | null, opts: { limit?: number } = {}
   }, [orgId, limit, tick]);
 
   return { wallet, rows, loading: loading && !!orgId, error, reload };
+}
+
+/* ------------------------------------------------------------------ */
+/* Stripe Express account: raw balance + payouts (owner only) */
+/* ------------------------------------------------------------------ */
+
+export const STRIPE_PAYOUT_STATUS: Record<StripePayoutDto["status"], string> = {
+  paid: "Paid",
+  pending: "Pending",
+  in_transit: "In transit",
+  canceled: "Canceled",
+  failed: "Failed",
+};
+
+export interface StripePayoutsData {
+  balance: StripeBalanceDto | null;
+  payouts: StripePayoutDto[];
+  hasMore: boolean;
+  loading: boolean;
+  loadingMore: boolean;
+  /** API error code/message when Stripe can't be read (STRIPE_NOT_CONNECTED, PAYMENTS_UNAVAILABLE…). */
+  error: unknown;
+  loadMore: () => Promise<void>;
+}
+
+/**
+ * GET /organizations/:orgId/stripe/balance + /stripe/payouts (Stripe cursor paging).
+ * `orgId` null = don't load (non-owners, no connected account).
+ */
+export function useStripePayouts(orgId: string | null, limit = 20): StripePayoutsData {
+  const [state, setState] = useState<{ key: string | null; balance: StripeBalanceDto | null; payouts: StripePayoutDto[]; hasMore: boolean; error: unknown; done: boolean }>({
+    key: null,
+    balance: null,
+    payouts: [],
+    hasMore: false,
+    error: null,
+    done: false,
+  });
+  const [loadingMore, setLoadingMore] = useState(false);
+  const key = orgId ? `${orgId}:${limit}` : null;
+
+  useEffect(() => {
+    if (!orgId || !key) return;
+    let alive = true;
+    Promise.all([api.organizations.stripeBalance(orgId).catch(() => null), api.organizations.stripePayouts(orgId, { limit })]).then(
+      ([balance, list]) => alive && setState({ key, balance, payouts: list.data ?? [], hasMore: !!list.hasMore, error: null, done: true }),
+      (error) => alive && setState({ key, balance: null, payouts: [], hasMore: false, error, done: true }),
+    );
+    return () => {
+      alive = false;
+    };
+  }, [orgId, key, limit]);
+
+  const fresh = state.key === key;
+  const loadMore = async () => {
+    if (!orgId || !fresh || !state.hasMore || loadingMore) return;
+    const last = state.payouts[state.payouts.length - 1];
+    setLoadingMore(true);
+    try {
+      const next = await api.organizations.stripePayouts(orgId, { limit, startingAfter: last?.id });
+      setState((s) => (s.key === key ? { ...s, payouts: [...s.payouts, ...(next.data ?? [])], hasMore: !!next.hasMore } : s));
+    } finally {
+      setLoadingMore(false);
+    }
+  };
+
+  return {
+    balance: fresh ? state.balance : null,
+    payouts: fresh ? state.payouts : [],
+    hasMore: fresh && state.hasMore,
+    loading: !!key && (!fresh || !state.done),
+    loadingMore,
+    error: fresh ? state.error : null,
+    loadMore,
+  };
 }
 
 /* ------------------------------------------------------------------ */

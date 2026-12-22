@@ -19,7 +19,9 @@ import { IconCalendarSolid, IconCheckCircle, IconChevronRight, IconClose, IconDo
 import { MapView } from "@/components/ui/map-view";
 import { Avatar, AvatarGroup, EmptyState, Rating, Spinner } from "@/components/ui/primitives";
 import { useToast } from "@/components/ui/toast";
+import { EventReviews } from "./_components/event-reviews";
 import { CancelRsvpModal, ConfirmRsvpModal, PasswordGateModal, useEventLocked } from "./_components/guest-modals";
+import { InviteResponse } from "./_components/invite-response";
 
 type Panel = "location" | "time" | "info" | null;
 type LoadStatus = "ready" | "locked" | "notfound" | "error";
@@ -40,7 +42,7 @@ function useEventData(id: string, refCode: string | undefined) {
   const signedIn = useNest((s) => !!s.user);
   const [tick, setTick] = useState(0);
   const key = `${id}|${tick}|${signedIn ? 1 : 0}`;
-  const [load, setLoad] = useState<{ key: string; status: LoadStatus; message?: string } | null>(null);
+  const [load, setLoad] = useState<{ key: string; status: LoadStatus; message?: string; code?: string; invite?: boolean } | null>(null);
   const [attendees, setAttendees] = useState<string[]>([]);
 
   useEffect(() => {
@@ -52,7 +54,9 @@ function useEventData(id: string, refCode: string | undefined) {
       .then((dto) => {
         if (!live) return;
         ingestEvents([dto]);
-        setLoad({ key, status: "ready" });
+        // E6: open invite to an invite-only event (viewer.invited is also true for org members and ticket holders)
+        const invite = dto.visibility === "invite_only" && !!dto.viewer?.invited && !dto.viewer?.hasTicket;
+        setLoad({ key, status: "ready", invite });
         if (!viewed.has(id)) {
           viewed.add(id);
           const ref = getTrackingRef(id);
@@ -65,7 +69,7 @@ function useEventData(id: string, refCode: string | undefined) {
           if (access) clearEventAccess(id);
           setLoad({ key, status: "locked" });
         } else if (isApiError(e) && (e.status === 404 || e.status === 403 || e.code === "EVENT_NOT_FOUND")) {
-          setLoad({ key, status: "notfound", message: e.status === 403 ? e.message : undefined });
+          setLoad({ key, status: "notfound", message: e.status === 403 ? e.message : undefined, code: e.code });
         } else {
           toast(errorMessage(e), "error");
           setLoad({ key, status: "error" });
@@ -94,6 +98,8 @@ function useEventData(id: string, refCode: string | undefined) {
   return {
     status: load && load.key === key ? load.status : "loading",
     message: load?.message,
+    code: load && load.key === key ? load.code : undefined,
+    invite: !!(load && load.key === key && load.invite),
     attendees,
     reload: () => setTick((t) => t + 1),
   };
@@ -141,7 +147,8 @@ export function EventDetails({ id, refCode }: { id: string; refCode?: string }) 
   const locked = useEventLocked(event);
   const signedIn = useNest((s) => !!s.user);
   const router = useRouter();
-  const { status, message, attendees, reload } = useEventData(id, refCode);
+  const { status, message, code, invite, attendees, reload } = useEventData(id, refCode);
+  const isMember = useNest((s) => !!event && s.myOrgs.some((o) => o.id === event.organizationId));
   const soldOut = !!event && isSoldOut(event);
   const [waitEntry, setWaitEntry] = useWaitlist(id, signedIn && soldOut && !order && !rsvp);
   const [waitBusy, setWaitBusy] = useState(false);
@@ -185,9 +192,26 @@ export function EventDetails({ id, refCode }: { id: string; refCode?: string }) 
           </div>
         ) : (
           <EmptyState
-            title="Event not found"
-            sub={message ?? "This event may have been removed or the link is wrong."}
-            action={<Button href="/dashboard">Back to Dashboard</Button>}
+            title={code === "INVITE_REQUIRED" ? "Invite only" : "Event not found"}
+            sub={
+              code === "INVITE_REQUIRED" && !signedIn
+                ? "This event is invite-only. Sign in with the account your invite was sent to."
+                : message ?? "This event may have been removed or the link is wrong."
+            }
+            action={
+              code === "INVITE_REQUIRED" && !signedIn ? (
+                <Button
+                  onClick={() => {
+                    rememberNext(`/events/${id}`);
+                    router.push("/auth/role");
+                  }}
+                >
+                  Sign in
+                </Button>
+              ) : (
+                <Button href="/dashboard">Back to Dashboard</Button>
+              )
+            }
           />
         )}
       </FlowPage>
@@ -249,6 +273,8 @@ export function EventDetails({ id, refCode }: { id: string; refCode?: string }) 
                 )}
               </p>
             </div>
+
+            {invite && !isMember && !order && !rsvp && !isPast && <InviteResponse eventId={event.id} />}
 
             {order ? (
               <div className="mt-2 flex flex-wrap items-center gap-4">
@@ -353,6 +379,8 @@ export function EventDetails({ id, refCode }: { id: string; refCode?: string }) 
                 )}
               </div>
             )}
+
+            {isPast && <EventReviews eventId={event.id} canReview={!!order || !!rsvp} />}
           </div>
 
           {/* Right */}

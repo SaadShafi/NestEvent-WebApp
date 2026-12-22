@@ -1,26 +1,31 @@
 "use client";
 
 import { useEffect, useMemo, useState } from "react";
-import { api, errorMessage } from "@/lib/api";
-import type { TicketDto } from "@/lib/api/types";
+import { api, errorMessage, isApiError } from "@/lib/api";
+import type { TicketDto, WaitlistEntryDto } from "@/lib/api/types";
+import { eventRole } from "@/lib/team-role";
 import type { EventItem } from "@/lib/types";
 import { cn } from "@/lib/utils";
+import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/form";
 import { IconSearch } from "@/components/ui/icons";
 import { Avatar, EmptyState } from "@/components/ui/primitives";
 import { useToast } from "@/components/ui/toast";
 import { usePaged } from "../_lib/event-ops";
-import { LoadMore, LoadState, OpsPage, UnderlineTabs } from "../_lib/ops-ui";
+import { stamp } from "../_lib/event-ops";
+import { LoadMore, LoadState, OpsPage, StatusPill, UnderlineTabs } from "../_lib/ops-ui";
 
 const REACTIONS = ["👋", "❤️", "🥳", "👍"] as const;
 
-type Tab = "all" | "scanned" | "not_scanned" | "guest_list";
+type Tab = "all" | "scanned" | "not_scanned" | "guest_list" | "waitlist";
 const TABS: { value: Tab; label: string }[] = [
   { value: "all", label: "All" },
   { value: "scanned", label: "Checked In" },
   { value: "not_scanned", label: "Not In" },
   { value: "guest_list", label: "Guest List" },
 ];
+// the host waitlist (GET /events/:id/waitlist) is owner / Event Manager only
+const MANAGER_TABS: { value: Tab; label: string }[] = [...TABS, { value: "waitlist", label: "Waitlist" }];
 
 interface Attendee {
   id: string;
@@ -49,8 +54,10 @@ function AttendeeGrid({ event }: { event: EventItem }) {
     return () => window.clearTimeout(t);
   }, [query]);
 
-  const tickets = usePaged<TicketDto>(`${event.id}:${tab}:${q}`, (page) =>
-    api.tickets.ofEvent(event.id, { tab, q: q || undefined, page, limit: 100 }),
+  const manager = eventRole(event) !== "Door Manager";
+  const waitlist = tab === "waitlist";
+  const tickets = usePaged<TicketDto>(waitlist ? null : `${event.id}:${tab}:${q}`, (page) =>
+    api.tickets.ofEvent(event.id, { tab: tab === "waitlist" ? "all" : tab, q: q || undefined, page, limit: 100 }),
   );
 
   const list = useMemo<Attendee[]>(() => {
@@ -80,14 +87,18 @@ function AttendeeGrid({ event }: { event: EventItem }) {
     <div className="flex flex-col gap-6">
       <div className="flex flex-col gap-4 md:flex-row md:items-end">
         <div className="md:flex-1">
-          <UnderlineTabs tabs={TABS} value={tab} onChange={setTab} />
+          <UnderlineTabs tabs={manager ? MANAGER_TABS : TABS} value={tab} onChange={setTab} />
         </div>
-        <div className="md:w-[320px]">
-          <Input value={query} onChange={(e) => setQuery(e.target.value)} placeholder="Search guests" left={<IconSearch size={18} />} aria-label="Search guests" />
-        </div>
+        {!waitlist && (
+          <div className="md:w-[320px]">
+            <Input value={query} onChange={(e) => setQuery(e.target.value)} placeholder="Search guests" left={<IconSearch size={18} />} aria-label="Search guests" />
+          </div>
+        )}
       </div>
 
-      {tickets.loading || (tickets.error && !list.length) ? (
+      {waitlist ? (
+        <Waitlist event={event} />
+      ) : tickets.loading || (tickets.error && !list.length) ? (
         <LoadState loading={tickets.loading} error={tickets.error} onRetry={tickets.reload} />
       ) : list.length === 0 ? (
         <EmptyState
@@ -129,7 +140,69 @@ function AttendeeGrid({ event }: { event: EventItem }) {
           ))}
         </div>
       )}
-      <LoadMore show={tickets.hasMore && !tickets.loading} loading={tickets.loadingMore} onClick={() => tickets.loadMore().catch((e) => toast(errorMessage(e), "error"))} />
+      {!waitlist && (
+        <LoadMore show={tickets.hasMore && !tickets.loading} loading={tickets.loadingMore} onClick={() => tickets.loadMore().catch((e) => toast(errorMessage(e), "error"))} />
+      )}
     </div>
+  );
+}
+
+/** Host waitlist: GET /events/:id/waitlist (waiting + offered, by position) with "Offer spot" (POST …/waitlist/:entryId/offer). */
+function Waitlist({ event }: { event: EventItem }) {
+  const toast = useToast();
+  const [busy, setBusy] = useState<string | null>(null);
+  const list = usePaged<WaitlistEntryDto>(`${event.id}:waitlist`, (page) => api.waitlist.ofEvent(event.id, { page, limit: 50 }));
+  const typeName = (id?: string) => (id ? event.ticketTypes.find((t) => t.id === id)?.name : undefined) ?? "Any ticket";
+
+  const offer = async (e: WaitlistEntryDto) => {
+    setBusy(e.id);
+    try {
+      await api.waitlist.offer(event.id, e.id);
+      toast(`Spot offered to ${e.user?.name ?? "this guest"}. They have a limited time to buy.`, "success");
+      list.reload();
+    } catch (err) {
+      toast(
+        isApiError(err, "NO_INVENTORY")
+          ? "No tickets are available for this entry. Free up inventory (or add tickets) first."
+          : isApiError(err, "ENTRY_NOT_FOUND")
+            ? "This guest is no longer waiting."
+            : errorMessage(err),
+        "error",
+      );
+      if (isApiError(err, "ENTRY_NOT_FOUND")) list.reload();
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  if (list.loading || (list.error && !list.items.length)) return <LoadState loading={list.loading} error={list.error} onRetry={list.reload} />;
+  if (!list.items.length) return <EmptyState title="Nobody on the waitlist" sub="Guests who join the waitlist of a sold-out ticket show up here." />;
+
+  return (
+    <>
+      <ul className="grid grid-cols-1 gap-3 md:grid-cols-2">
+        {list.items.map((e) => (
+          <li key={e.id} className="flex items-center gap-4 rounded-[24px] bg-surface-2 px-5 py-4">
+            <span className="w-8 shrink-0 text-center font-display text-[20px] font-bold text-dim">{e.position}</span>
+            <Avatar size={44} src={e.user?.avatar} alt={e.user?.name ?? "Guest"} />
+            <div className="flex min-w-0 flex-1 flex-col">
+              <span className="truncate text-[16px] font-semibold text-text">{e.user?.name ?? "Guest"}</span>
+              <span className="truncate text-xs text-dim">
+                {typeName(e.ticketTypeId)} × {e.qty} · joined {stamp(e.createdAt)}
+              </span>
+              {e.status === "offered" && e.offerExpiresAt && <span className="text-xs text-accent">Offer expires {stamp(e.offerExpiresAt)}</span>}
+            </div>
+            {e.status === "offered" ? (
+              <StatusPill label="Offered" tone="primary" />
+            ) : (
+              <Button size="sm" variant="white" loading={busy === e.id} disabled={!!busy && busy !== e.id} onClick={() => void offer(e)}>
+                Offer spot
+              </Button>
+            )}
+          </li>
+        ))}
+      </ul>
+      <LoadMore show={list.hasMore} loading={list.loadingMore} onClick={() => list.loadMore().catch((err) => toast(errorMessage(err), "error"))} />
+    </>
   );
 }

@@ -4,6 +4,7 @@ import { useRouter } from "next/navigation";
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { api, errorMessage } from "@/lib/api";
 import { onRealtime, realtime } from "@/lib/api/realtime";
+import { eventRole } from "@/lib/team-role";
 import type { EventItem } from "@/lib/types";
 import { cn } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
@@ -12,6 +13,8 @@ import { useToast } from "@/components/ui/toast";
 import { IconCheckCircle, IconWarn } from "@/components/ui/icons";
 import { scanTicket, stamp, useLoad, type ScanOutcome } from "../_lib/event-ops";
 import { IconCamera, IconKeypad, IconScan, OpsPage } from "../_lib/ops-ui";
+import { useOfflineScanner, type OfflineAdmission } from "./offline";
+import { OfflinePanel, OfflineResultCard } from "./offline-panel";
 
 /* The Barcode Detection API isn't in TypeScript's DOM lib yet. */
 interface DetectedBarcode {
@@ -58,6 +61,13 @@ function Scanner({ event }: { event: EventItem }) {
   const [torch, setTorch] = useState<boolean | null>(null);
   const [code, setCode] = useState("");
   const [result, setResult] = useState<ScanOutcome | null>(null);
+  const [offlineResult, setOfflineResult] = useState<OfflineAdmission | null>(null);
+  // EVT-09: offline scanning against a downloaded roster (online scanning stays the default)
+  const offline = useOfflineScanner(event.id);
+  const offlineRef = useRef(offline);
+  useEffect(() => {
+    offlineRef.current = offline;
+  });
   const [checking, setChecking] = useState(false);
   const busyRef = useRef(false);
 
@@ -105,7 +115,17 @@ function Scanner({ event }: { event: EventItem }) {
       busyRef.current = true;
       setChecking(true);
       try {
+        const off = offlineRef.current;
+        if (off.active) {
+          // local check against the roster; the admission is queued and synced when online
+          const local = await off.admit(value);
+          setResult(null);
+          setOfflineResult(local);
+          toast(local.ok ? `Admitted offline · ${local.holderName}` : local.reason, local.ok ? "success" : "error");
+          return;
+        }
         const out = await scanTicket(event.id, value);
+        setOfflineResult(null);
         setResult(out);
         if (out.state === "invalid") {
           toast(out.reason, "error");
@@ -127,6 +147,11 @@ function Scanner({ event }: { event: EventItem }) {
     },
     [toast, router, event.id, reloadStats],
   );
+
+  // camera detections go through the same handler (was never wired: detected codes were dropped)
+  useEffect(() => {
+    handleRef.current = (c) => void handle(c);
+  }, [handle]);
 
   const stop = useCallback(() => {
     if (timerRef.current) window.clearInterval(timerRef.current);
@@ -318,7 +343,9 @@ function Scanner({ event }: { event: EventItem }) {
             </Button>
           </form>
 
-          {result && <ResultCard result={result} />}
+          {offlineResult ? <OfflineResultCard result={offlineResult} /> : result && <ResultCard result={result} />}
+
+          <OfflinePanel eventId={event.id} offline={offline} manager={eventRole(event) !== "Door Manager"} />
 
           {recent.length > 0 && (
             <div className="flex flex-col gap-3 rounded-[24px] bg-surface-2 p-5">

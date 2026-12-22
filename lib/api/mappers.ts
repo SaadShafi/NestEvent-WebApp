@@ -651,19 +651,36 @@ export function promoToApi(p: PromoCode, eventId: string, tz = localTz()): T.Pro
   };
 }
 
-export function trackingFromApi(l: T.TrackingLinkDto): TrackingLink & { active: boolean; deletable: boolean; publishable: boolean; ref: string } {
-  const label = (l.label ?? "").trim();
-  const sources: TrackingLink["source"][] = ["Instagram", "TikTok", "Snapchat", "Share", "Community", "Email", "Message", "Link", "Other"];
+/** API channel → closest legacy UI source (icon fallback for TrackingLink.source). */
+const CHANNEL_SOURCE: Partial<Record<T.TrackingChannel, TrackingLink["source"]>> = {
+  instagram: "Instagram",
+  tiktok: "TikTok",
+  snapchat: "Snapchat",
+  email: "Email",
+  sms: "Message",
+  website: "Link",
+  influencer: "Community",
+  facebook: "Share",
+  x: "Share",
+  youtube: "Share",
+};
+
+export function trackingFromApi(
+  l: T.TrackingLinkDto,
+): TrackingLink & { active: boolean; deletable: boolean; publishable: boolean; ref: string; channel: T.TrackingChannel; label: string } {
+  const channel = l.channel ?? "other";
   return {
     id: l.id,
     name: l.campaign,
-    source: sources.find((s) => s.toLowerCase() === label.toLowerCase()) ?? "Other",
+    source: CHANNEL_SOURCE[channel] ?? "Other",
+    channel,
+    label: (l.label ?? "").trim(),
     url: l.url ?? "",
     clicks: l.stats?.clicks ?? 0,
     sales: l.stats?.orders ?? 0,
     revenue: fromCents(l.stats?.revenue),
     createdAt: l.createdAt,
-    lastActivity: l.deactivatedAt,
+    lastActivity: l.lastActivityAt ?? undefined,
     active: l.active,
     deletable: l.deletable,
     publishable: l.publishable,

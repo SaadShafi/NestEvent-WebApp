@@ -5,15 +5,16 @@ import { useRouter } from "next/navigation";
 import { useEffect, useRef, useState } from "react";
 import { FlowPage } from "@/components/shell/flow-layout";
 import { Button } from "@/components/ui/button";
-import { PillTabs } from "@/components/ui/form";
+import { EventCard } from "@/components/ui/event-card";
+import { Chip, PillTabs } from "@/components/ui/form";
 import { IconDots, IconInstagram, IconPin, IconPlay, IconShare, IconSnapchat, IconVerified, IconX, IconYoutube } from "@/components/ui/icons";
 import { Avatar, EmptyState, Spinner } from "@/components/ui/primitives";
 import { useToast } from "@/components/ui/toast";
 import { api, errorMessage, isApiError, type Dto } from "@/lib/api";
-import { conversationFromApi } from "@/lib/api/mappers";
+import { conversationFromApi, eventFromApi } from "@/lib/api/mappers";
 import { compact } from "@/lib/data";
 import { useNest } from "@/lib/store";
-import type { SocialLinks } from "@/lib/types";
+import type { EventItem, SocialLinks } from "@/lib/types";
 import { cn, copyText } from "@/lib/utils";
 import { ReportModal } from "@/app/(app)/social/_components/report-modal";
 import {
@@ -438,9 +439,12 @@ function ProfileBody({
               <EmptyState title={postsError ? "Posts unavailable" : "No posts yet"} sub={postsError ?? undefined} />
             ))}
 
-          {tab === "events" && (
-            <EmptyState title="No events yet" sub={`${name} hasn't published any events.`} action={<Button href="/dashboard">Explore events</Button>} />
-          )}
+          {tab === "events" &&
+            (blocked ? (
+              <EmptyState title={`You blocked ${name}`} sub="Unblock to see their events." />
+            ) : (
+              <JoinedEvents userId={user.id} name={name} isMe={isMe} />
+            ))}
         </div>
       </div>
 
@@ -451,6 +455,112 @@ function ProfileBody({
         onClose={() => setReport(false)}
       />
     </FlowPage>
+  );
+}
+
+type Scope = "upcoming" | "past";
+const EVENTS_PAGE = 24;
+
+/** UserEventCardDto → the EventItem the shared EventCard renders (not upserted: the card is a partial event). */
+const cardToItem = (c: Dto.UserEventCardDto): EventItem =>
+  eventFromApi({
+    ...c,
+    location: { city: c.city },
+    ticketTypes: [],
+    attendance: "ticketed",
+    visibility: "public",
+  } as unknown as Dto.EventDto);
+
+/** "Joined Events": GET /users/:id/events?scope=upcoming|past (events the user holds a ticket / RSVP for). */
+function JoinedEvents({ userId, name, isMe }: { userId: string; name: string; isMe: boolean }) {
+  const toast = useToast();
+  const [scope, setScope] = useState<Scope>("upcoming");
+  const [state, setState] = useState<{ key: string; items: EventItem[]; page: number; hasMore: boolean; error?: string; code?: string } | null>(null);
+  const [loadingMore, setLoadingMore] = useState(false);
+  const key = `${userId}:${scope}`;
+  const view = state?.key === key ? state : null;
+
+  useEffect(() => {
+    let cancelled = false;
+    api.users
+      .events(userId, { scope, page: 1, limit: EVENTS_PAGE })
+      .then((res) => {
+        if (cancelled) return;
+        const total = res.pagination?.totalPages;
+        setState({ key, items: res.data.map(cardToItem), page: 1, hasMore: total != null ? 1 < total : res.data.length >= EVENTS_PAGE });
+      })
+      .catch((e) => {
+        if (!cancelled) setState({ key, items: [], page: 1, hasMore: false, error: errorMessage(e), code: isApiError(e) ? e.code : undefined });
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [userId, scope, key]);
+
+  const loadMore = async () => {
+    if (!view || loadingMore) return;
+    setLoadingMore(true);
+    const next = view.page + 1;
+    try {
+      const res = await api.users.events(userId, { scope, page: next, limit: EVENTS_PAGE });
+      const total = res.pagination?.totalPages;
+      setState((s) =>
+        s && s.key === key
+          ? {
+              ...s,
+              items: [...s.items, ...res.data.map(cardToItem).filter((m) => !s.items.some((x) => x.id === m.id))],
+              page: next,
+              hasMore: total != null ? next < total : res.data.length >= EVENTS_PAGE,
+            }
+          : s,
+      );
+    } catch (e) {
+      toast(errorMessage(e), "error");
+    } finally {
+      setLoadingMore(false);
+    }
+  };
+
+  const emptyCopy = () => {
+    if (view?.code === "ATTENDANCE_HIDDEN") return { title: "Events hidden", sub: `${name} keeps the events they attend private.` };
+    if (view?.code === "PRIVATE_ACCOUNT") return { title: "This account is private", sub: `Follow ${name} to see the events they attend.` };
+    if (view?.error) return { title: "Events unavailable", sub: view.error };
+    return scope === "upcoming"
+      ? { title: "No upcoming events", sub: isMe ? "Events you get tickets for show up here." : `${name} isn't going to any upcoming events yet.` }
+      : { title: "No past events", sub: isMe ? "Events you attended show up here." : `${name} hasn't attended any events yet.` };
+  };
+
+  return (
+    <div className="flex flex-col gap-5">
+      <div className="flex gap-2">
+        <Chip active={scope === "upcoming"} onClick={() => setScope("upcoming")}>
+          Upcoming
+        </Chip>
+        <Chip active={scope === "past"} onClick={() => setScope("past")}>
+          Past
+        </Chip>
+      </div>
+      {!view ? (
+        <div className="grid min-h-[200px] place-items-center">
+          <Spinner />
+        </div>
+      ) : view.items.length ? (
+        <>
+          <div className="flex flex-wrap gap-6">
+            {view.items.map((e) => (
+              <EventCard key={e.id} event={e} href={`/events/${e.id}`} compact />
+            ))}
+          </div>
+          {view.hasMore && (
+            <Button variant="white" onClick={loadMore} loading={loadingMore} className="mx-auto">
+              Load more
+            </Button>
+          )}
+        </>
+      ) : (
+        <EmptyState {...emptyCopy()} action={!view.error ? <Button href="/dashboard">Explore events</Button> : undefined} />
+      )}
+    </div>
   );
 }
 

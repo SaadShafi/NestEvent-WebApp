@@ -6,7 +6,7 @@ import { api, errorMessage, fromCents } from "@/lib/api";
 import { trackingFromApi } from "@/lib/api/mappers";
 import type { TrackingLinkDto } from "@/lib/api/types";
 import { compact, money } from "@/lib/data";
-import { conversion } from "@/lib/marketing";
+import { channelLabel, conversion } from "@/lib/marketing";
 import type { EventItem } from "@/lib/types";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/form";
@@ -14,7 +14,7 @@ import { IconChevronRight, IconPlus, IconSearch } from "@/components/ui/icons";
 import { useToast } from "@/components/ui/toast";
 import { useLoad, usePaged } from "../_lib/event-ops";
 import { LoadMore, LoadState, OpsPage, OpsTitle } from "../_lib/ops-ui";
-import { EventMiniCard, MiniStat, SourceIcon } from "../_lib/marketing-ui";
+import { ChannelIcon, EventMiniCard, MiniStat } from "../_lib/marketing-ui";
 import { ChoicePills } from "../../new/_lib/wizard-ui";
 
 type Range = "7" | "30" | "90" | "all";
@@ -42,7 +42,7 @@ function List({ event }: { event: EventItem }) {
     return Object.fromEntries(rows.map((r) => [r.id, { clicks: r.periodStats.clicks, sales: r.periodStats.orders, revenue: fromCents(r.periodStats.grossSales) }]));
   });
   const statsOf = (l: (typeof all)[number]): Totals => (range === "all" ? l : (period.data?.[l.id] ?? { clicks: 0, sales: 0, revenue: 0 }));
-  const links = all.filter((l) => !q.trim() || `${l.name} ${l.source}`.toLowerCase().includes(q.trim().toLowerCase()));
+  const links = all.filter((l) => !q.trim() || `${l.name} ${channelLabel(l.channel)} ${l.label}`.toLowerCase().includes(q.trim().toLowerCase()));
   const t = links.reduce((a, l) => {
     const s = statsOf(l);
     return { clicks: a.clicks + s.clicks, sales: a.sales + s.sales, revenue: a.revenue + s.revenue };
@@ -98,12 +98,13 @@ function List({ event }: { event: EventItem }) {
               <Link href={`${base}/${l.id}`} className="flex flex-col gap-4 rounded-[24px] bg-surface-2 px-5 py-4 transition hover:bg-surface-3/40">
                 <div className="flex items-center gap-3">
                   <span className="grid h-11 w-11 shrink-0 place-items-center rounded-full bg-[#2a1a0c] text-accent">
-                    <SourceIcon source={l.source} size={20} />
+                    <ChannelIcon channel={l.channel} size={20} />
                   </span>
                   <span className="flex min-w-0 flex-1 flex-col">
                     <span className="truncate text-[16px] font-semibold text-text">{l.name}</span>
                     <span className="text-xs text-dim">
-                      {l.source}
+                      {channelLabel(l.channel)}
+                      {l.label && ` · ${l.label}`}
                       {!l.active && " · Inactive"}
                     </span>
                   </span>
