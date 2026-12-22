@@ -13,6 +13,7 @@ import { Modal, Spinner } from "@/components/ui/primitives";
 import { useToast } from "@/components/ui/toast";
 import { IconEdit, IconTrash } from "@/components/ui/icons";
 import { EventHero, EventOverview, HeroPill } from "../../../_components/event-overview";
+import { EventThemePanel } from "../../../_components/event-theme-panel";
 import { useDraft, WIZARD, wizardNav, writeTicketStash } from "../_lib/use-draft";
 import { ChoicePills, InfoNote } from "../_lib/wizard-ui";
 import { isEditingLive, savedId, saveDraft, wizardErrorMessage } from "../_lib/sync";
@@ -28,6 +29,8 @@ export default function ReviewEventPage() {
   const [syncing, setSyncing] = useState(true);
   const [syncError, setSyncError] = useState<string | null>(null);
   const [preview, setPreview] = useState<Dto.FeePreviewDto | null>(null);
+  // the saved event (theme + flyer as stored on the server) for the Event Theme panel
+  const [saved, setSaved] = useState<Dto.EventDto | null>(null);
   const [busy, setBusy] = useState<"draft" | "publish" | "delete" | "payer" | null>(null);
 
   // Review = everything the wizard collected is saved on the server, then GET /events/:id/fee-preview
@@ -38,6 +41,7 @@ export default function ReviewEventPage() {
       .then(async (ev) => {
         if (!alive) return;
         setSyncError(null);
+        setSaved(ev);
         if (ev.attendance === "ticketed" && ev.ticketTypes.length) {
           const p = await api.events.feePreview(ev.id).catch(() => null);
           if (alive) setPreview(p);
@@ -204,7 +208,15 @@ export default function ReviewEventPage() {
         <EventOverview
           event={overview}
           detailsLabel="Description"
-          rightExtra={feePanel}
+          rightExtra={
+            feePanel || saved ? (
+              <div className="flex flex-col gap-4">
+                {feePanel}
+                {/* auto colours from the flyer (POST /events/:id/theme/extract) or picked by hand (PATCH /events/:id/theme) */}
+                {!syncing && saved && <EventThemePanel eventId={saved.id} initial={saved.theme} hasImage={!!(saved.flyer || saved.cover)} />}
+              </div>
+            ) : null
+          }
           onEditTicket={(t) => {
             writeTicketStash(null);
             router.push(`${WIZARD.ticketsAdd}?edit=${t.id}`);

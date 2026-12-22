@@ -15,6 +15,7 @@ import { PillTabs } from "@/components/ui/form";
 import { IconInstagram, IconPin, IconShare, IconSnapchat, IconVerified, IconX, IconYoutube } from "@/components/ui/icons";
 import { Avatar, EmptyState, Stars } from "@/components/ui/primitives";
 import { useToast } from "@/components/ui/toast";
+import { FollowersModal } from "./followers-modal";
 
 export interface ProfileData {
   id: string;
@@ -27,8 +28,8 @@ export interface ProfileData {
   rating?: number;
   bio?: string;
   stats: { posts: number; followers: string; followings: number };
-  /** Posts tab tiles: images from the organization's events (a tile opens its event). */
-  gallery: { src: string; eventId?: string }[];
+  /** Posts tab tiles: the organization's posts (open the post), else images from its events (open the event). */
+  gallery: { src: string; eventId?: string; postId?: string; video?: boolean }[];
   social?: SocialLinks;
   /** User id that Message starts a conversation with (the organization's owner). */
   messageUserId?: string;
@@ -59,10 +60,12 @@ export function ProfileView({
   const [tab, setTab] = useState<Tab>("posts");
   const [followBusy, setFollowBusy] = useState(false);
   const [messaging, setMessaging] = useState(false);
+  const [followersOpen, setFollowersOpen] = useState(false);
 
-  // Gallery tiles come from the organization's events: open the event.
-  const openTile = (eventId?: string) => {
-    if (eventId) router.push(`/events/${eventId}`);
+  // Post tiles open the post; event-image tiles (no posts yet) open the event.
+  const openTile = (g: ProfileData["gallery"][number]) => {
+    if (g.postId) router.push(`/social/post/${g.postId}`);
+    else if (g.eventId) router.push(`/events/${g.eventId}`);
   };
 
   const follow = async () => {
@@ -179,7 +182,7 @@ export function ProfileView({
 
           <div className="inline-flex w-full flex-wrap items-center gap-2 rounded-[22px] bg-surface-2 p-2 pl-3 sm:w-fit">
             <StatCell value={String(profile.stats.posts)} label="Posts" />
-            <StatCell value={profile.stats.followers} label="Followers" />
+            <StatCell value={profile.stats.followers} label="Followers" onClick={() => setFollowersOpen(true)} />
             <StatCell value={String(profile.stats.followings)} label="Followings" />
             {/* outline Follow button with an orange border (not the white outline variant) */}
             <button
@@ -217,11 +220,15 @@ export function ProfileView({
                   <button
                     key={`${g.src}-${i}`}
                     type="button"
-                    onClick={() => openTile(g.eventId)}
+                    onClick={() => openTile(g)}
                     className="group relative aspect-[3/4] overflow-hidden rounded-[16px] bg-surface-2"
-                    aria-label="Open event"
+                    aria-label={g.postId ? "Open post" : "Open event"}
                   >
-                    <Image src={g.src} alt="" fill sizes="300px" className="object-cover transition group-hover:scale-105" />
+                    {g.video ? (
+                      <video src={g.src} muted preload="metadata" playsInline className="absolute inset-0 h-full w-full object-cover transition group-hover:scale-105" />
+                    ) : (
+                      <Image src={g.src} alt="" fill sizes="300px" className="object-cover transition group-hover:scale-105" />
+                    )}
                   </button>
                 ))}
               </div>
@@ -242,15 +249,23 @@ export function ProfileView({
         </div>
       </div>
 
+      <FollowersModal orgId={profile.id} name={profile.name} open={followersOpen} onClose={() => setFollowersOpen(false)} />
     </FlowPage>
   );
 }
 
-function StatCell({ value, label }: { value: string; label: string }) {
-  return (
-    <div className="flex min-w-[64px] flex-col items-center px-2">
+function StatCell({ value, label, onClick }: { value: string; label: string; onClick?: () => void }) {
+  const inner = (
+    <>
       <span className="text-[18px] font-semibold text-text">{value}</span>
       <span className="text-[12px] text-muted">{label}</span>
-    </div>
+    </>
+  );
+  return onClick ? (
+    <button type="button" onClick={onClick} className="flex min-w-[64px] flex-col items-center rounded-[14px] px-2 transition hover:bg-surface">
+      {inner}
+    </button>
+  ) : (
+    <div className="flex min-w-[64px] flex-col items-center px-2">{inner}</div>
   );
 }

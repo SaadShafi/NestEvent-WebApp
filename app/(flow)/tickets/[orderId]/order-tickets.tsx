@@ -2,14 +2,16 @@
 
 import Link from "next/link";
 import { useEffect, useState } from "react";
-import { api, errorMessage } from "@/lib/api";
+import { api, errorMessage, isApiError, type Dto } from "@/lib/api";
 import { eventFromApi, orderFromApi } from "@/lib/api/mappers";
 import { formatEventDate } from "@/lib/data";
 import { useNest } from "@/lib/store";
 import type { Order } from "@/lib/types";
 import { FlowPage } from "@/components/shell/flow-layout";
 import { Button } from "@/components/ui/button";
+import { IconDoc } from "@/components/ui/icons";
 import { EmptyState, Spinner } from "@/components/ui/primitives";
+import { useToast } from "@/components/ui/toast";
 
 /** Orders that hold tickets; unpaid / expired / cancelled ones are not listed. */
 const HOLDS_TICKETS = new Set(["paid", "refund_requested", "refund_declined", "partially_refunded", "refunded"]);
@@ -37,12 +39,15 @@ export function OrderTickets({ orderId }: { orderId: string }) {
   const event = useNest((s) => (order ? s.events.find((e) => e.id === order.eventId) : undefined));
   const orders = useNest((s) => s.orders);
   const [state, setState] = useState<{ done: boolean; error?: string }>({ done: false });
+  // checkout file answers of this order (opened through a 5-minute signed link)
+  const [files, setFiles] = useState<{ orderId: string; list: Dto.OrderAnswerDto[] } | null>(null);
 
   useEffect(() => {
     let off = false;
     (async () => {
       try {
         const dto = await loadOrder(orderId);
+        if (!off) setFiles({ orderId, list: (dto.answers ?? []).filter((a) => a.type === "file_upload" && (a.hasFile || a.filePurged)) });
         // other orders for the same event: refresh them so their tickets (and QR payloads) are known
         const siblings = useNest.getState().orders.filter((o) => o.eventId === dto.eventId && o.id !== dto.id && HOLDS_TICKETS.has(o.status ?? "paid"));
         await Promise.allSettled(siblings.map((o) => api.orders.get(o.id).then((x) => useNest.getState().upsertOrders([orderFromApi(x)]))));
@@ -119,7 +124,59 @@ export function OrderTickets({ orderId }: { orderId: string }) {
               })
           )}
         </div>
+
+        {files && files.orderId === order.id && files.list.length > 0 && <FileAnswers orderId={order.id} answers={files.list} />}
       </div>
     </FlowPage>
+  );
+}
+
+/** The buyer's own checkout uploads: GET /orders/:id/answers/:questionId/file → signed URL, opened in a new tab. */
+function FileAnswers({ orderId, answers }: { orderId: string; answers: Dto.OrderAnswerDto[] }) {
+  const toast = useToast();
+  const [busy, setBusy] = useState<string | null>(null);
+  const [purged, setPurged] = useState<string[]>([]);
+
+  const open = async (a: Dto.OrderAnswerDto) => {
+    if (busy) return;
+    // open the tab synchronously (popup blockers), then point it at the signed link
+    const win = window.open("", "_blank");
+    setBusy(a.questionId);
+    try {
+      const f = await api.orders.answerFile(orderId, a.questionId);
+      if (win) win.location.href = f.url;
+      else window.location.assign(f.url);
+    } catch (e) {
+      win?.close();
+      if (isApiError(e, "FILE_PURGED")) setPurged((p) => [...p, a.questionId]);
+      toast(errorMessage(e), "error");
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  return (
+    <div className="mt-4 flex flex-col gap-3">
+      <p className="px-1 text-[15px] font-semibold text-text">Your uploads</p>
+      {answers.map((a) => {
+        const gone = a.filePurged || purged.includes(a.questionId);
+        return (
+          <div key={a.questionId} className="flex items-center gap-4 rounded-[22px] bg-surface-2 px-5 py-4">
+            <span className="grid h-11 w-11 shrink-0 place-items-center rounded-full bg-surface text-accent">
+              <IconDoc size={20} />
+            </span>
+            <span className="flex min-w-0 flex-1 flex-col">
+              <span className="truncate text-[15px] font-medium text-text">{a.question}</span>
+              <span className="truncate text-[13px] text-muted">{gone ? "Deleted after the retention period" : a.fileName ?? "Uploaded file"}</span>
+            </span>
+            {!gone && (
+              <Button variant="ghost" size="sm" loading={busy === a.questionId} disabled={!!busy && busy !== a.questionId} onClick={() => open(a)}>
+                Open
+              </Button>
+            )}
+          </div>
+        );
+      })}
+    </div>
   );
 }

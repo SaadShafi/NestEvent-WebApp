@@ -24,6 +24,7 @@ import { NestLogo } from "@/components/ui/nest-logo";
 import { LocationInput } from "@/components/ui/location-input";
 import { CreateMenu } from "@/components/shell/create-menu";
 import { LogoutModal } from "@/components/shell/logout-modal";
+import { MessagesBadge } from "@/components/shell/messages-badge";
 
 const NAV = [
   { href: "/dashboard", label: "Dashboard", icon: IconDashboard, roles: ["guest", "organizer"] },
@@ -147,6 +148,15 @@ export function AppShell({ children }: { children: ReactNode }) {
       }
     });
   };
+  /** Clicking a notification marks it read (POST /notifications/:id/read) if read-all hasn't already. */
+  const openNotice = (n: Notice) => {
+    if (n.read) return;
+    useNest.setState((s) => ({
+      notifications: s.notifications.map((x) => (x.id === n.id ? { ...x, read: true } : x)),
+      unreadCount: Math.max(0, s.unreadCount - 1),
+    }));
+    api.notifications.read(n.id).catch(() => {});
+  };
   const nav = user ? NAV.filter((n) => n.roles.includes(role)) : NAV.filter((n) => BROWSE.includes(n.href));
 
   const sidebar = (
@@ -166,6 +176,7 @@ export function AppShell({ children }: { children: ReactNode }) {
             >
               <Icon size={22} />
               {n.label}
+              {n.href === "/messages" && <MessagesBadge />}
             </Link>
           );
         })}
@@ -289,14 +300,17 @@ export function AppShell({ children }: { children: ReactNode }) {
                     <Link
                       key={n.id}
                       href={n.href}
-                      onClick={() => setNotifOpen(false)}
+                      onClick={() => {
+                        openNotice(n);
+                        setNotifOpen(false);
+                      }}
                       className="block rounded-[14px] px-3 py-2.5 text-sm text-text hover:bg-surface"
                     >
                       {n.text}
                       <span className="mt-0.5 block text-xs font-medium text-accent">{inviteIds.has(n.id) ? "View invitation →" : "View →"}</span>
                     </Link>
                   ) : (
-                    <div key={n.id} className="rounded-[14px] px-3 py-2.5 text-sm text-muted hover:bg-surface">
+                    <div key={n.id} onClick={() => openNotice(n)} className="rounded-[14px] px-3 py-2.5 text-sm text-muted hover:bg-surface">
                       {n.text}
                     </div>
                   ),

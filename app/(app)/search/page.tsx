@@ -252,17 +252,23 @@ function useSearchResults(reqKey: string): Results | null {
     const { tab, needle, filters, dmin } = JSON.parse(reqKey) as { tab: Tab; needle: string; filters: EventListQuery; dmin: number };
     const empty = { key: reqKey, events: [], orgs: [], users: [] };
     const run = async (): Promise<Results> => {
+      // H1 typed search endpoints: GET /discovery/search/organizations | users | events
       if (tab === "organizations") {
-        const r = await api.discovery.search({ type: "organizations", q: needle || undefined, limit: 50 });
-        const orgs = (r.data as Dto.OrganizationDto[]).map((o) => ({ ...orgFromApi(o), following: o.following }));
+        const r = await api.discovery.searchOrganizations({ q: needle || undefined, limit: 50 });
+        const orgs = r.data.map((o) => ({ ...orgFromApi(o), following: o.following }));
         useNest.getState().upsertOrganizations(orgs);
         return { ...empty, orgs };
       }
       if (tab === "users") {
-        const r = await api.discovery.search({ type: "users", q: needle || undefined, limit: 50 });
-        return { ...empty, users: (r.data as Dto.PublicUserDto[]).map(personFromApi) };
+        const r = await api.discovery.searchUsers({ q: needle || undefined, limit: 50 });
+        return { ...empty, users: r.data.map(personFromApi) };
       }
-      const r = await api.events.list({ ...filters, q: needle || undefined, tonight: tab === "tonight" || undefined, sort: "soon", limit: 50 });
+      const hasFilters = Object.keys(filters).length > 0;
+      let r: { data: Dto.EventDto[] };
+      if (tab === "tonight" && !needle && !hasFilters) r = await api.discovery.tonight({ limit: 50 });
+      else if (tab === "events" && needle && !hasFilters) r = await api.discovery.searchEvents({ q: needle, limit: 50 });
+      // filters (price, date, radius, city) and keyword-within-tonight go through the full event list query
+      else r = await api.events.list({ ...filters, q: needle || undefined, tonight: tab === "tonight" || undefined, sort: "soon", limit: 50 });
       let list = ingestEvents(r.data);
       // the API filters by max radius only; the Filter screen's minimum distance is applied here
       if (dmin > 0 && filters.lat != null && filters.lng != null) {

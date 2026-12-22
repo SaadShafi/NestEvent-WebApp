@@ -1,8 +1,9 @@
 "use client";
 
 import Image from "next/image";
+import { useRouter } from "next/navigation";
 import { useEffect, useState } from "react";
-import { api, errorMessage, fromCents } from "@/lib/api";
+import { api, errorMessage, fromCents, type Dto } from "@/lib/api";
 import { money } from "@/lib/data";
 import { useNest } from "@/lib/store";
 import { formatValidity, issuedTicketValidity } from "@/lib/ticket-validity";
@@ -14,6 +15,7 @@ import { IconVerified } from "@/components/ui/icons";
 import { EmptyState, Spinner } from "@/components/ui/primitives";
 import { QrActions, QrCanvas } from "@/components/ui/qr-code";
 import { loadOrder } from "../order-tickets";
+import { TransferModal } from "./transfer-modal";
 
 function shortCountry(c?: string) {
   if (!c) return "";
@@ -24,8 +26,11 @@ function shortCountry(c?: string) {
 export function QrTicket({ orderId, ticketId }: { orderId: string; ticketId: string }) {
   const order = useNest((s) => s.orders.find((o) => o.id === orderId));
   const event = useNest((s) => (order ? s.events.find((e) => e.id === order.eventId) : undefined));
-  const [state, setState] = useState<{ done: boolean; error?: string; fallback?: OrderTicket }>({ done: false });
+  const [state, setState] = useState<{ done: boolean; error?: string; fallback?: OrderTicket; meta?: Pick<Dto.TicketDto, "transferable" | "status" | "ownerId"> }>({ done: false });
   const ticket = order?.tickets.find((t) => t.id === ticketId) ?? state.fallback;
+  const meId = useNest((s) => s.user?.id);
+  const router = useRouter();
+  const [transferOpen, setTransferOpen] = useState(false);
 
   // fresh order (tickets + signed QR payloads); GET /tickets/:id when the ticket isn't on it (e.g. transferred in)
   useEffect(() => {
@@ -34,8 +39,15 @@ export function QrTicket({ orderId, ticketId }: { orderId: string; ticketId: str
       try {
         const dto = await loadOrder(orderId);
         let fallback: OrderTicket | undefined;
-        if (!dto.tickets?.some((t) => t.id === ticketId)) {
-          const t = await api.tickets.get(ticketId);
+        // GET /tickets/:id also says whether the ticket can be transferred (and who owns it now)
+        const inOrder = dto.tickets?.some((t) => t.id === ticketId);
+        const full = await api.tickets.get(ticketId).catch((e) => {
+          if (!inOrder) throw e;
+          return null;
+        });
+        const meta = full ? { transferable: full.transferable, status: full.status, ownerId: full.ownerId } : undefined;
+        if (!inOrder && full) {
+          const t = full;
           fallback = {
             id: t.id,
             ticketTypeId: t.ticketTypeId,
@@ -50,7 +62,7 @@ export function QrTicket({ orderId, ticketId }: { orderId: string; ticketId: str
             scannedAt: t.scannedAt,
           };
         }
-        if (!off) setState({ done: true, fallback });
+        if (!off) setState({ done: true, fallback, meta });
       } catch (e) {
         if (!off) setState({ done: true, error: errorMessage(e) });
       }
@@ -87,6 +99,10 @@ export function QrTicket({ orderId, ticketId }: { orderId: string; ticketId: str
   // Organizer Ticket Validity rules, evaluated by the API (Figma "My Ticket" Valid / Expired)
   const validity = refunded || cancelled ? null : issuedTicketValidity(ticket.validity);
   const dateOnly = !!validity?.dateOnly;
+  // same day-level check as Event Details; the API refuses ended events anyway (EVENT_ENDED)
+  const ended = event.status === "past" || (!!event.endDate && event.endDate < new Date().toISOString().slice(0, 10));
+  const meta = state.meta;
+  const canTransfer = !!meta?.transferable && meta.status === "valid" && (!meId || meta.ownerId === meId) && !refunded && !ended;
 
   return (
     <FlowPage title="Ticket" backHref={`/tickets/${order.id}`} width="sm" stacked>
@@ -172,7 +188,25 @@ export function QrTicket({ orderId, ticketId }: { orderId: string; ticketId: str
             subtitle={`${ticket.qty} × ${ticket.ticketTypeName} · ${event.venue}`}
             fileName={`nest-ticket-${ticket.code}.png`}
           />
+          {canTransfer && (
+            <Button variant="ghost" size="lg" block className="mt-3" onClick={() => setTransferOpen(true)}>
+              Transfer Ticket
+            </Button>
+          )}
         </div>
+        {canTransfer && (
+          <TransferModal
+            ticketId={ticket.id}
+            open={transferOpen}
+            onClose={() => setTransferOpen(false)}
+            onTransferred={() => {
+              setTransferOpen(false);
+              // the ticket left my tickets: refresh the order and go back to it
+              void loadOrder(orderId).catch(() => {});
+              router.replace(`/tickets/${orderId}`);
+            }}
+          />
+        )}
       </div>
     </FlowPage>
   );

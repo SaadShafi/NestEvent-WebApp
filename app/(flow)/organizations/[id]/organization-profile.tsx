@@ -7,6 +7,7 @@ import { loadTaxonomy } from "@/lib/api/session";
 import { compact } from "@/lib/data";
 import { categoryLabel, ingestEvents } from "@/lib/event-sync";
 import { useNest } from "@/lib/store";
+import { ingestPosts } from "@/app/(app)/social/_components/social-api";
 import type { EventItem } from "@/lib/types";
 import { FlowPage } from "@/components/shell/flow-layout";
 import { Button } from "@/components/ui/button";
@@ -14,7 +15,7 @@ import { EmptyState, Spinner } from "@/components/ui/primitives";
 import { ProfileView, type ProfileData } from "../_components/profile-view";
 
 type Load =
-  | { id: string; status: "ok"; org: Dto.OrganizationDto; summary: Dto.RatingSummaryDto | null; events: EventItem[] }
+  | { id: string; status: "ok"; org: Dto.OrganizationDto; summary: Dto.RatingSummaryDto | null; events: EventItem[]; posts: Dto.PostDto[]; postsTotal: number | null }
   | { id: string; status: "error"; notFound: boolean; message: string };
 
 /** Public organization profile: GET /organizations/:id, its published events, rating summary, follow / message. */
@@ -32,11 +33,22 @@ export function OrganizationProfile({ id }: { id: string }) {
       api.organizations.get(id),
       api.reviews.orgSummary(id).catch(() => null),
       api.events.list({ organizationId: id, sort: "soon", limit: 50 }).catch(() => ({ data: [] as Dto.EventDto[] })),
+      // S2: posts published as this organization
+      api.social.orgPosts(id, { page: 1, limit: 60 }).catch(() => null),
     ])
-      .then(([org, summary, list]) => {
+      .then(([org, summary, list, posts]) => {
         if (!live) return;
         useNest.getState().upsertOrganizations([orgFromApi(org)]);
-        setLoad({ id, status: "ok", org, summary, events: ingestEvents(list.data) });
+        if (posts) ingestPosts(posts.data);
+        setLoad({
+          id,
+          status: "ok",
+          org,
+          summary,
+          events: ingestEvents(list.data),
+          posts: posts?.data ?? [],
+          postsTotal: posts ? posts.pagination?.total ?? posts.data.length : null,
+        });
         setFollow({ id, following: !!org.following, followers: org.stats?.followers ?? 0 });
       })
       .catch((e) => {
@@ -58,7 +70,16 @@ export function OrganizationProfile({ id }: { id: string }) {
     const loc = o.location?.city
       ? [o.location.city, o.location.country].filter(Boolean).join(", ")
       : o.location?.address;
-    const gallery = view.events.flatMap((e) => [e.cover, ...(e.gallery ?? [])].filter(Boolean).map((src) => ({ src, eventId: e.id })));
+    const postTiles = view.posts.flatMap((p) => {
+      const m = p.media[0];
+      if (!m) return [];
+      const video = m.type === "video";
+      return [{ src: video ? m.thumbnailUrl || m.url : m.url, video: video && !m.thumbnailUrl, postId: p.id }];
+    });
+    // no posts yet: fall back to the images of the organization's events
+    const gallery = postTiles.length
+      ? postTiles
+      : view.events.flatMap((e) => [e.cover, ...(e.gallery ?? [])].filter(Boolean).map((src) => ({ src, eventId: e.id })));
     return {
       id: o.id,
       name: o.name,
@@ -70,7 +91,7 @@ export function OrganizationProfile({ id }: { id: string }) {
       rating: view.summary?.avg ?? o.rating?.avg ?? undefined,
       bio: o.description,
       stats: {
-        posts: o.stats?.events ?? view.events.length,
+        posts: view.postsTotal || (o.stats?.events ?? view.events.length),
         followers: compact(followState?.followers ?? o.stats?.followers ?? 0),
         followings: 0,
       },

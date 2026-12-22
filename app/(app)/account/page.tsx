@@ -6,6 +6,7 @@ import { useEffect, useMemo, useState } from "react";
 import { Avatar, EmptyState, Spinner, Stars } from "@/components/ui/primitives";
 import { useToast } from "@/components/ui/toast";
 import {
+  IconBookmark,
   IconEdit,
   IconInstagram,
   IconPin,
@@ -150,6 +151,9 @@ export default function AccountPage() {
         </Link>
         <Link href="/account/friends" className="ml-2 inline-flex h-13 items-center rounded-full bg-accent-gradient px-10 text-[15px] font-semibold text-white shadow-[0_8px_24px_rgba(255,106,0,0.3)] hover:brightness-110">
           Friend list
+        </Link>
+        <Link href="/account/saved" className="inline-flex h-13 items-center gap-2 rounded-full bg-surface px-8 text-[15px] font-semibold text-text hover:bg-surface-3">
+          <IconBookmark size={16} /> Saved
         </Link>
       </div>
 
