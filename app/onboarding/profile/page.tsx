@@ -12,10 +12,11 @@ import { useToast } from "@/components/ui/toast";
 import { MediaThumb, PhotoGuidelineTile } from "@/components/ui/uploader";
 import { errorMessage, type Dto } from "@/lib/api";
 import { useNest } from "@/lib/store";
+import { socialErrors, socialFieldErrors, type FormSocialKey, type SocialErrors } from "@/lib/socials";
 import type { LocationValue, SocialLinks } from "@/lib/types";
 import { displayNameError, displayNameSaveError, loadMe, saveProfile, uploadAvatar } from "../_lib/profile";
 
-type SocialKey = keyof SocialLinks;
+type SocialKey = FormSocialKey;
 
 const SOCIALS: { key: SocialKey; label: string; icon: ReactNode }[] = [
   { key: "instagram", label: "Instagram", icon: <IconInstagram size={22} /> },
@@ -47,6 +48,7 @@ export default function ProfileSetupPage() {
   const [location, setLocation] = useState<LocationValue | null>(null);
   const [zipcode, setZipcode] = useState("");
   const [errors, setErrors] = useState<{ name?: string }>({});
+  const [linkErrors, setLinkErrors] = useState<SocialErrors>({});
 
   // Prefill once per account from the store user, then the API profile (display name lives there only).
   const userId = user?.id;
@@ -111,12 +113,23 @@ export default function ProfileSetupPage() {
     }
   };
 
+  const rows = () =>
+    Object.fromEntries(SOCIALS.map(({ key }) => [key, { url: social[key] ?? "", on: enabled[key] }])) as Record<
+      SocialKey,
+      { url: string; on: boolean }
+    >;
+
   const submit = async (e: FormEvent) => {
     e.preventDefault();
+    const links = rows();
+    const linkErrs = socialErrors(links);
+    setLinkErrors(linkErrs);
+    if (Object.keys(linkErrs).length) setShowSocial(true);
     if (!displayName.trim()) {
       setErrors({ name: "Display name is required" });
       return;
     }
+    if (Object.keys(linkErrs).length) return;
     setSaving(true);
     const nameErr = await displayNameError(displayName, me?.displayName);
     if (nameErr) {
@@ -125,11 +138,6 @@ export default function ProfileSetupPage() {
       return;
     }
     setErrors({});
-    const links: SocialLinks = {};
-    SOCIALS.forEach(({ key }) => {
-      const v = social[key]?.trim();
-      if (enabled[key] && v) links[key] = v;
-    });
     try {
       await saveProfile(me, { displayName, bio, avatar, socials: links, location, city, country, zipcode });
       setOnboarded(true);
@@ -137,8 +145,12 @@ export default function ProfileSetupPage() {
       router.push("/dashboard");
     } catch (err) {
       const nameError = displayNameSaveError(err);
+      const apiLinkErrs = socialFieldErrors(err);
       if (nameError) setErrors({ name: nameError });
-      else toast(errorMessage(err), "error");
+      else if (Object.keys(apiLinkErrs).length) {
+        setLinkErrors(apiLinkErrs);
+        setShowSocial(true);
+      } else toast(errorMessage(err), "error");
     } finally {
       setSaving(false);
     }
@@ -188,7 +200,8 @@ export default function ProfileSetupPage() {
           </div>
           {showSocial &&
             SOCIALS.map(({ key, label, icon }) => (
-              <div key={key} className="flex h-[56px] items-center gap-3 rounded-full bg-surface pl-3 pr-3">
+              <div key={key} className="flex flex-col gap-1">
+              <div className={`flex h-[56px] items-center gap-3 rounded-full bg-surface pl-3 pr-3 ${linkErrors[key] ? "ring-1 ring-danger" : ""}`}>
                 <span className="grid h-8 w-8 shrink-0 place-items-center">{icon}</span>
                 <input
                   type="url"
@@ -199,10 +212,19 @@ export default function ProfileSetupPage() {
                     const v = e.target.value;
                     setSocial((s) => ({ ...s, [key]: v }));
                     if (v && !enabled[key]) setEnabled((en) => ({ ...en, [key]: true }));
+                    if (linkErrors[key]) setLinkErrors((le) => ({ ...le, [key]: undefined }));
                   }}
+                  aria-invalid={!!linkErrors[key]}
+                  aria-describedby={linkErrors[key] ? `social-${key}-error` : undefined}
                   className="h-full min-w-0 flex-1 bg-transparent text-[14px] text-text placeholder:text-dim"
                 />
                 <Toggle checked={enabled[key]} onChange={(v) => setEnabled((en) => ({ ...en, [key]: v }))} label={`Show ${label}`} />
+              </div>
+              {linkErrors[key] && (
+                <p id={`social-${key}-error`} role="alert" className="pl-4 text-xs text-danger">
+                  {linkErrors[key]}
+                </p>
+              )}
               </div>
             ))}
         </div>

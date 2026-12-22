@@ -2,6 +2,7 @@
  * Converts between API DTOs (cents, ISO UTC, snake_case enums) and the UI types in lib/types.ts
  * (dollars, local date + time strings, the app's own enums), so screens keep their design.
  */
+import { socialsFromApi } from "../socials";
 import { fromCents, toCents } from "./client";
 import type * as T from "./types";
 import type {
@@ -415,7 +416,7 @@ export function userFromApi(u: T.MeDto | T.PublicUserDto, role?: User["role"]): 
     title: u.title,
     bio: u.bio,
     location: u.location ? { address: u.location.address ?? u.location.city ?? "", ...u.location } : undefined,
-    social: u.socials,
+    social: socialsFromApi(u.socials),
     interests: u.interests,
     verified: u.verified,
     role: role ?? (me.preferredMode === "host" ? "organizer" : "guest"),
@@ -434,7 +435,7 @@ export function orgFromApi(o: T.OrganizationDto, team?: T.MemberDto[]): Organiza
     cover: o.cover,
     email: o.email,
     phone: o.phone,
-    social: o.socials,
+    social: socialsFromApi(o.socials),
     location: o.location ? { address: o.location.address ?? o.location.city ?? "", ...o.location } : undefined,
     rating: o.rating?.avg ?? undefined,
     ratingCount: fmtCount(o.rating?.count),

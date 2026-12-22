@@ -7,7 +7,8 @@ import { api, errorMessage, isApiError } from "@/lib/api";
 import { loadMyOrganizations, loadTaxonomy } from "@/lib/api/session";
 import type { OrganizationDto, OrganizationInput } from "@/lib/api/types";
 import { useNest } from "@/lib/store";
-import type { LocationValue, SocialLinks } from "@/lib/types";
+import { buildSocialsPayload, socialErrors, socialFieldErrors, socialsForCreate, type FormSocialKey } from "@/lib/socials";
+import type { LocationValue } from "@/lib/types";
 import { isEmail } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
 import { Chip, Field, Input, PhoneInput, Select, Textarea, Toggle } from "@/components/ui/form";
@@ -19,7 +20,7 @@ import { useToast } from "@/components/ui/toast";
 import { IconInstagram, IconSnapchat, IconX, IconYoutube } from "@/components/ui/icons";
 import { e164, splitPhone, toApiMedia } from "../_lib/org-api";
 
-type SocialKey = keyof SocialLinks;
+type SocialKey = FormSocialKey;
 
 const SOCIALS: { key: SocialKey; icon: ReactNode; label: string }[] = [
   { key: "instagram", icon: <IconInstagram size={22} />, label: "Instagram" },
@@ -119,13 +120,12 @@ function OrganizationForm({ initial }: { initial: OrganizationDto | null }) {
     if (!name.trim()) errs.name = "Organization name is required";
     if (!type) errs.type = "Choose an organization type";
     if (email && !isEmail(email)) errs.email = "Enter a valid email";
+    for (const [k, msg] of Object.entries(socialErrors(social))) errs[`socials.${k}`] = msg!;
     setErrors(errs);
     if (Object.keys(errs).length) return toast("Please fix the highlighted fields", "error");
 
-    const links: SocialLinks = {};
-    (Object.keys(social) as SocialKey[]).forEach((k) => {
-      if (social[k].on && social[k].url.trim()) links[k] = social[k].url.trim();
-    });
+    // BUG-01: on edit a cleared link is sent as null (remove); on create only filled links are sent
+    const links = initial ? buildSocialsPayload(social, initial.socials) : socialsForCreate(social);
     const address = location?.address ?? [city, country].filter(Boolean).join(", ");
     setBusy(true);
     try {
@@ -162,6 +162,13 @@ function OrganizationForm({ initial }: { initial: OrganizationDto | null }) {
     } catch (e) {
       if (isApiError(e, "ORGANIZATION_NAME_TAKEN")) setErrors({ name: "An organization with this name already exists" });
       else if (isApiError(e, "INVALID_TAXONOMY")) setErrors({ type: "Choose a type and categories from the list" });
+      else {
+        const linkErrs = socialFieldErrors(e);
+        if (Object.keys(linkErrs).length) {
+          setErrors(Object.fromEntries(Object.entries(linkErrs).map(([k, m]) => [`socials.${k}`, m!])));
+          return;
+        }
+      }
       toast(errorMessage(e), "error");
     } finally {
       setBusy(false);
@@ -282,16 +289,29 @@ function OrganizationForm({ initial }: { initial: OrganizationDto | null }) {
             {socialRows.map((k) => {
               const s = SOCIALS.find((x) => x.key === k)!;
               return (
-                <div key={k} className="flex h-13 items-center gap-3 rounded-full bg-surface pl-4 pr-3">
+                <div key={k} className="flex flex-col gap-1">
+                <div className={`flex h-13 items-center gap-3 rounded-full bg-surface pl-4 pr-3 ${errors[`socials.${k}`] ? "ring-1 ring-danger" : ""}`}>
                   <span className="shrink-0">{s.icon}</span>
                   <input
                     value={social[k].url}
-                    onChange={(e) => setSocial((v) => ({ ...v, [k]: { ...v[k], url: e.target.value } }))}
+                    onChange={(e) => {
+                      const url = e.target.value;
+                      setSocial((v) => ({ ...v, [k]: { url, on: v[k].on || (!v[k].url && !!url) } }));
+                      if (errors[`socials.${k}`]) setErrors((er) => ({ ...er, [`socials.${k}`]: "" }));
+                    }}
+                    aria-invalid={!!errors[`socials.${k}`]}
+                    aria-describedby={errors[`socials.${k}`] ? `social-${k}-error` : undefined}
                     placeholder="Enter URL"
                     aria-label={`${s.label} URL`}
                     className="h-full flex-1 bg-transparent text-sm text-text placeholder:text-dim"
                   />
                   <Toggle checked={social[k].on} onChange={(on) => setSocial((v) => ({ ...v, [k]: { ...v[k], on } }))} label={`Enable ${s.label}`} />
+                </div>
+                {errors[`socials.${k}`] && (
+                  <p id={`social-${k}-error`} role="alert" className="pl-4 text-xs text-danger">
+                    {errors[`socials.${k}`]}
+                  </p>
+                )}
                 </div>
               );
             })}

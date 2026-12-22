@@ -4,7 +4,8 @@
 import { api, isApiError, uploadFile, type Dto } from "@/lib/api";
 import { setMe } from "@/lib/api/session";
 import { useNest } from "@/lib/store";
-import type { LocationValue, SocialLinks } from "@/lib/types";
+import { buildSocialsPayload, type FormSocialKey } from "@/lib/socials";
+import type { LocationValue } from "@/lib/types";
 
 /** Fresh /users/me (also refreshes the store user). */
 export async function loadMe() {
@@ -51,7 +52,8 @@ export interface ProfileFields {
   bio: string;
   /** "" removes the current avatar; undefined leaves it alone. */
   avatar?: string;
-  socials: SocialLinks;
+  /** The rows the form shows; an off or blank row removes that link. */
+  socials: Record<FormSocialKey, { url: string; on: boolean }>;
   location: LocationValue | null;
   city: string;
   country: string;
@@ -71,14 +73,8 @@ export async function saveProfile(me: Dto.MeDto | null, f: ProfileFields) {
   const hasLoc = Object.values(loc).some((v) => v !== undefined && v !== "");
   const body: Parameters<typeof api.users.updateMe>[0] = {
     bio: f.bio.trim(),
-    // keep links the web form doesn't show (tiktok / website); "" clears a hidden one
-    socials: {
-      ...me?.socials,
-      instagram: f.socials.instagram?.trim() ?? "",
-      x: f.socials.x?.trim() ?? "",
-      youtube: f.socials.youtube?.trim() ?? "",
-      snapchat: f.socials.snapchat?.trim() ?? "",
-    },
+    // BUG-01: URL sets, null removes; links the form doesn't show (tiktok / website) are kept
+    socials: buildSocialsPayload(f.socials, me?.socials),
     ...(hasLoc ? { location: loc } : {}),
   };
   if (f.displayName.trim() !== (me?.displayName ?? "")) body.displayName = f.displayName.trim();

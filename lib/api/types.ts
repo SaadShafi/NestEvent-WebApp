@@ -30,13 +30,14 @@ export interface LocationDto {
   lat?: number;
   lng?: number;
 }
+/** Per link: a URL sets it, null removes it, a missing key leaves it unchanged (BUG-01). Never send "". */
 export interface SocialLinksDto {
-  instagram?: string;
-  x?: string;
-  youtube?: string;
-  snapchat?: string;
-  tiktok?: string;
-  website?: string;
+  instagram?: string | null;
+  x?: string | null;
+  youtube?: string | null;
+  snapchat?: string | null;
+  tiktok?: string | null;
+  website?: string | null;
 }
 
 export interface PublicUserDto {

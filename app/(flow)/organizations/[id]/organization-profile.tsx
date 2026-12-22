@@ -3,6 +3,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { api, errorMessage, isApiError, type Dto } from "@/lib/api";
 import { orgFromApi } from "@/lib/api/mappers";
+import { socialsFromApi } from "@/lib/socials";
 import { loadTaxonomy } from "@/lib/api/session";
 import { compact } from "@/lib/data";
 import { categoryLabel, ingestEvents } from "@/lib/event-sync";
@@ -96,7 +97,7 @@ export function OrganizationProfile({ id }: { id: string }) {
         followings: 0,
       },
       gallery,
-      social: o.socials,
+      social: socialsFromApi(o.socials),
       messageUserId: o.ownerId,
     };
   }, [view, followState, orgCats, orgTypes]);
