@@ -126,13 +126,21 @@ export function txFromApi(t: WalletTransactionDto, labels: Record<string, string
   };
 }
 
+/**
+ * Requests whose money has not reached the bank: open ones, `failed` transfers (funds stay reserved until Finance
+ * retries or rejects) and `transferred` ones whose bank payout failed (Connect `payout.failed` sets failureReason).
+ */
+export function withdrawalNeedsAttention(w: WithdrawalDto) {
+  return w.status === "pending" || w.status === "on_hold" || w.status === "processing" || w.status === "failed" || (w.status === "transferred" && !!w.failureReason);
+}
+
 export function withdrawalRow(w: WithdrawalDto): WalletTransaction {
-  const open = w.status === "pending" || w.status === "on_hold" || w.status === "processing";
+  const open = withdrawalNeedsAttention(w);
   const reason = w.holdReason || w.rejectReason || w.failureReason;
   return {
     id: `wd-${w.id}`,
     name: "Withdrawal",
-    role: `Bank transfer · ${WITHDRAWAL_STATUS[w.status] ?? w.status}${reason ? ` · ${reason}` : ""}`,
+    role: `Bank transfer · ${w.status === "transferred" && w.failureReason ? "Not delivered by your bank, update it in Stripe" : (WITHDRAWAL_STATUS[w.status] ?? w.status)}${reason ? ` · ${reason}` : ""}`,
     amount: -fromCents(w.amount),
     at: w.createdAt,
     status: open ? "pending" : "completed",
@@ -202,8 +210,8 @@ export function useOrgWallet(orgId: string | null, opts: { limit?: number } = {}
         const neverMoved = new Set(["rejected", "payment_failed"]);
         const list = [
           ...ledger.data.map((t) => txFromApi(t, labels, titles)),
-          // reserve / restore / transfer of every withdrawal are ledger entries; open requests also get a row in Pending
-          ...wds.data.filter((x) => x.status === "pending" || x.status === "on_hold" || x.status === "processing").map(withdrawalRow),
+          // reserve / restore / transfer of every withdrawal are ledger entries; open, failed and undelivered requests also get a row in Pending
+          ...wds.data.filter(withdrawalNeedsAttention).map(withdrawalRow),
           ...dps.data.filter((x) => x.status === "payment_pending" || x.status === "pending_review" || neverMoved.has(x.status)).map(depositRow),
         ].sort((a, b) => b.at.localeCompare(a.at));
         setWallet(w);
