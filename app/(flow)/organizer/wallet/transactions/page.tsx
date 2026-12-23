@@ -1,11 +1,12 @@
 "use client";
 
-import { useMemo, useState } from "react";
+import { useSearchParams } from "next/navigation";
+import { Suspense, useMemo, useState } from "react";
 import { sameDay, useActiveOrg, useOrgWallet } from "@/lib/wallet-store";
 import { FlowPage } from "@/components/shell/flow-layout";
 import { PillTabs } from "@/components/ui/form";
 import { DisplayTitle, EmptyState } from "@/components/ui/primitives";
-import { CancelWithdrawalButton, DatePill, TX_TABS, TransactionRow, WalletLoading, WalletReady, type TxTab } from "../_components/wallet-ui";
+import { CancelWithdrawalButton, DatePill, StripePayoutsSection, TX_TABS, TransactionRow, WalletLoading, WalletReady, type TxTab } from "../_components/wallet-ui";
 
 export default function TransactionsPage() {
   return (
@@ -17,17 +18,26 @@ export default function TransactionsPage() {
           History
         </DisplayTitle>
         <WalletReady>
-          <Transactions />
+          <Suspense fallback={<WalletLoading />}>
+            <Transactions />
+          </Suspense>
         </WalletReady>
       </div>
     </FlowPage>
   );
 }
 
+type Tab = TxTab | "payouts";
+
 function Transactions() {
   const { orgId, isOwner } = useActiveOrg();
-  const { rows: transactions, loading, reload } = useOrgWallet(orgId);
-  const [tab, setTab] = useState<TxTab>("completed");
+  const { wallet, rows: transactions, loading, reload } = useOrgWallet(orgId);
+  // ?tab=payouts from the wallet's "Bank payouts" preview
+  const initial = useSearchParams().get("tab");
+  const [tab, setTab] = useState<Tab>(initial === "payouts" || initial === "pending" ? initial : "completed");
+  // Stripe payouts of the connected account (GET /stripe/payouts) are owner-only
+  const showPayouts = isOwner && !!wallet?.payoutAccount.connected;
+  const tabs: { value: Tab; label: string }[] = showPayouts ? [...TX_TABS, { value: "payouts", label: "Bank Payouts" }] : TX_TABS;
   const [date, setDate] = useState(() => new Date());
 
   // pending requests stay listed until they're resolved, whatever day they were made
@@ -37,6 +47,15 @@ function Transactions() {
   );
   const isToday = sameDay(date, new Date());
   const label = date.toLocaleDateString("en-US", { month: "short", day: "numeric", year: "numeric" });
+
+  if (tab === "payouts" && showPayouts) {
+    return (
+      <div className="flex flex-col gap-4">
+        <PillTabs<Tab> size="md" tabs={tabs} value={tab} onChange={setTab} />
+        <StripePayoutsSection orgId={orgId} />
+      </div>
+    );
+  }
 
   return (
     <div className="flex flex-col gap-4">
@@ -54,7 +73,7 @@ function Transactions() {
           </button>
         )}
       </div>
-      <PillTabs<TxTab> size="md" tabs={TX_TABS} value={tab} onChange={setTab} />
+      <PillTabs<Tab> size="md" tabs={tabs} value={tab} onChange={setTab} />
       {loading ? (
         <WalletLoading />
       ) : rows.length === 0 ? (

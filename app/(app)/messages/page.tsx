@@ -4,7 +4,7 @@ import Image from "next/image";
 import { useRouter, useSearchParams } from "next/navigation";
 import { Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Avatar, EmptyState, PageTitle, Spinner } from "@/components/ui/primitives";
-import { IconAttachment, IconCheck, IconDoc, IconDots, IconSearch, IconSend, IconSmile } from "@/components/ui/icons";
+import { IconAttachment, IconCheck, IconDoc, IconDots, IconSearch, IconSend, IconSmile, IconTrash } from "@/components/ui/icons";
 import { useToast } from "@/components/ui/toast";
 import { api, errorMessage, newIdempotencyKey, type Dto } from "@/lib/api";
 import { conversationFromApi, messageFromApi } from "@/lib/api/mappers";
@@ -366,6 +366,20 @@ function Messages() {
     }
   };
 
+  /** DELETE /conversations/messages/:id (own messages only); the inbox preview follows the new last message. */
+  const removeMessage = async (m: Message) => {
+    if (!window.confirm("Delete this message?")) return;
+    try {
+      await api.messaging.deleteMessage(m.id);
+      useNest.setState((s) => ({ messages: s.messages.filter((x) => x.id !== m.id) }));
+      const last = [...useNest.getState().messages].reverse().find((x) => x.conversationId === m.conversationId);
+      setPreviews((p) => ({ ...p, [m.conversationId]: last ? last.text || (last.attachment ? `Sent ${last.attachment.name}` : "") : "" }));
+      toast("Message deleted", "success");
+    } catch (e) {
+      toast(errorMessage(e), "error");
+    }
+  };
+
   const send = () => {
     const t = text.trim();
     if (!t || !active) return;
@@ -543,7 +557,7 @@ function Messages() {
                 )}
                 {!threadLoading && thread.length === 0 && <p className="text-center text-sm text-dim">Say hello to {active.name} 👋</p>}
                 {thread.map((m) => (
-                  <Bubble key={m.id} m={m} avatar={active.avatar} />
+                  <Bubble key={m.id} m={m} avatar={active.avatar} onDelete={removeMessage} />
                 ))}
               </div>
             </div>
@@ -615,11 +629,46 @@ function Attachment({ a }: { a: NonNullable<Message["attachment"]> }) {
   );
 }
 
-function Bubble({ m, avatar }: { m: Message; avatar?: string }) {
+function Bubble({ m, avatar, onDelete }: { m: Message; avatar?: string; onDelete?: (m: Message) => void }) {
   const mine = m.senderId === "me";
+  // own messages: a delete action shows on hover (desktop) or after a long press (touch)
+  const [actions, setActions] = useState(false);
+  const press = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const cancelPress = () => {
+    if (press.current) clearTimeout(press.current);
+    press.current = null;
+  };
   if (mine) {
+    const deletable = !!onDelete && !m.id.startsWith("tmp-");
     return (
-      <div className="flex justify-end">
+      <div
+        className="group flex items-center justify-end gap-2"
+        onTouchStart={() => {
+          if (!deletable) return;
+          cancelPress();
+          press.current = setTimeout(() => setActions(true), 500);
+        }}
+        onTouchEnd={cancelPress}
+        onTouchMove={cancelPress}
+        onMouseLeave={() => setActions(false)}
+      >
+        {deletable && (
+          <button
+            type="button"
+            onClick={() => {
+              setActions(false);
+              onDelete(m);
+            }}
+            className={cn(
+              "grid h-8 w-8 shrink-0 place-items-center rounded-full bg-surface text-danger transition hover:bg-surface-3 focus:opacity-100",
+              actions ? "opacity-100" : "opacity-0 group-hover:opacity-100",
+            )}
+            aria-label="Delete message"
+            title="Delete message"
+          >
+            <IconTrash size={15} />
+          </button>
+        )}
         <div className="max-w-[70%] rounded-[16px] bg-surface px-4 py-3">
           {m.attachment && <div className={cn(m.text && "mb-2")}><Attachment a={m.attachment} /></div>}
           {m.text && <p className="text-[14px] text-text">{m.text}</p>}

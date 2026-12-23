@@ -64,6 +64,7 @@ export const Input = forwardRef<HTMLInputElement, InputProps>(function Input(
       <input
         ref={ref}
         className={cn(inputBase, "h-13", left && "pl-12", right && "pr-12", invalid && "border-danger/60", className)}
+        aria-invalid={invalid || undefined}
         {...rest}
       />
       {right && (
@@ -407,6 +408,8 @@ export function RangeSlider({
   onChange,
   format = (n) => String(n),
   rightLabel,
+  disabled,
+  label,
 }: {
   min: number;
   max: number;
@@ -414,11 +417,14 @@ export function RangeSlider({
   onChange: (v: [number, number]) => void;
   format?: (n: number) => string;
   rightLabel?: string;
+  disabled?: boolean;
+  /** Prefix for the thumbs' accessible names, e.g. "Price" → "Price minimum". */
+  label?: string;
 }) {
   const [lo, hi] = value;
   const pct = (n: number) => ((n - min) / (max - min)) * 100;
   return (
-    <div className="flex flex-col gap-2">
+    <div className={cn("flex flex-col gap-2", disabled && "pointer-events-none opacity-40")} aria-disabled={disabled || undefined}>
       {rightLabel && <div className="text-right text-sm text-text">{rightLabel}</div>}
       {/* track + both thumbs share one 22px box so the thumbs sit centred on the line */}
       <div className="relative my-2 h-[22px]">
@@ -432,7 +438,9 @@ export function RangeSlider({
           max={max}
           value={lo}
           onChange={(e) => onChange([Math.min(Number(e.target.value), hi - 1), hi])}
-          aria-label="Minimum"
+          disabled={disabled}
+          aria-label={label ? `${label} minimum` : "Minimum"}
+          aria-valuetext={format(lo)}
         />
         <input
           type="range"
@@ -441,7 +449,9 @@ export function RangeSlider({
           max={max}
           value={hi}
           onChange={(e) => onChange([lo, Math.max(Number(e.target.value), lo + 1)])}
-          aria-label="Maximum"
+          disabled={disabled}
+          aria-label={label ? `${label} maximum` : "Maximum"}
+          aria-valuetext={format(hi)}
         />
       </div>
       {/* labels shift from left- to right-aligned along the track so they never overflow;

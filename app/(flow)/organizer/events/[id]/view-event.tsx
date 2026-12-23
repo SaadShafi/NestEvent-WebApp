@@ -19,6 +19,7 @@ import {
   IconCalendar,
   IconChevronRight,
   IconClose,
+  IconDoc,
   IconEdit,
   IconEyeOff,
   IconLink,
@@ -31,6 +32,7 @@ import { TicketEditorModal } from "../../_components/ticket-editor-modal";
 import { useEventOps } from "./_lib/event-ops";
 import { IconFlash } from "@/app/(app)/dashboard/_components/dashboard-icons";
 import { IconCash, IconGift, IconReceipt, IconScan } from "./_lib/ops-ui";
+import { CancellationPanel } from "./_lib/cancellation-panel";
 
 const rowIcon = "grid h-12 w-12 shrink-0 place-items-center rounded-full bg-surface text-accent";
 
@@ -277,6 +279,7 @@ export function ViewEvent({ id }: { id: string }) {
           <p className="rounded-[20px] bg-accent/10 px-5 py-3 text-sm text-muted">This event is in review. It goes live as soon as it is approved.</p>
         )}
         {status === "cancelled" && <p className="rounded-[20px] bg-danger/10 px-5 py-3 text-sm text-danger">This event was cancelled.</p>}
+        {status === "cancelled" && <CancellationPanel eventId={event.id} />}
 
         <EventOverview
           event={shown}
@@ -318,6 +321,12 @@ export function ViewEvent({ id }: { id: string }) {
                 icon={<IconCash size={22} />}
                 title="Door Sales (In-Person)"
                 sub={event.doorSales?.enabled ? "Sell tickets at the venue · On" : "Sell tickets at the venue"}
+              />
+              <LinkRow
+                href={`/organizer/events/${event.id}/terms`}
+                icon={<IconDoc size={22} />}
+                title="Event Terms"
+                sub={event.terms ? `Shown at checkout · v${event.terms.version}` : "Shown at checkout"}
               />
               <LinkRow
                 href={`/organizer/events/${event.id}/validity`}

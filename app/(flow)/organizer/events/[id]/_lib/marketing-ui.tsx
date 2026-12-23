@@ -3,11 +3,12 @@
 import Image from "next/image";
 import type { ReactNode } from "react";
 import { formatEventDate } from "@/lib/data";
-import { promoState } from "@/lib/marketing";
+import { promoState, type TrackingChannel } from "@/lib/marketing";
 import type { EventItem, PromoCode, TrackingSource } from "@/lib/types";
 import { cn } from "@/lib/utils";
 import {
   IconDots,
+  IconGlobe,
   IconInstagram,
   IconLink,
   IconMail,
@@ -15,6 +16,8 @@ import {
   IconShare,
   IconSnapchat,
   IconTeam,
+  IconX,
+  IconYoutube,
 } from "@/components/ui/icons";
 
 /** Event thumbnail card shown on top of promo / tracking link screens. */
@@ -60,6 +63,52 @@ function IconTikTok({ size = 22 }: { size?: number }) {
       <path d="M16.6 3c.4 2 1.7 3.4 3.9 3.6v3a7.3 7.3 0 0 1-3.9-1.2v6.4A5.8 5.8 0 1 1 10.8 9v3.1a2.8 2.8 0 1 0 2.8 2.8V3h3Z" />
     </svg>
   );
+}
+
+function IconFacebook({ size = 22 }: { size?: number }) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 24 24" fill="currentColor" aria-hidden>
+      <path d="M13.5 21v-7.5h2.6l.4-3h-3V8.6c0-.9.3-1.5 1.5-1.5h1.6V4.4A21 21 0 0 0 14.3 4c-2.3 0-3.9 1.4-3.9 4v2.5H7.8v3h2.6V21h3.1Z" />
+    </svg>
+  );
+}
+
+function IconQr({ size = 22 }: { size?: number }) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={1.8} strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+      <path d="M4 4h6v6H4zM14 4h6v6h-6zM4 14h6v6H4zM14 14h2v2h-2zM18 18h2v2h-2zM14 18v2M18 14h2" />
+    </svg>
+  );
+}
+
+/** Icon for an API tracking channel (instagram, tiktok, … qr, other). */
+export function ChannelIcon({ channel, size = 22 }: { channel: TrackingChannel; size?: number }) {
+  switch (channel) {
+    case "instagram":
+      return <IconInstagram size={size} />;
+    case "tiktok":
+      return <IconTikTok size={size} />;
+    case "snapchat":
+      return <IconSnapchat size={size} />;
+    case "facebook":
+      return <IconFacebook size={size} />;
+    case "x":
+      return <IconX size={size} />;
+    case "youtube":
+      return <IconYoutube size={size} />;
+    case "email":
+      return <IconMail size={size} />;
+    case "sms":
+      return <IconMessage size={size} />;
+    case "website":
+      return <IconGlobe size={size} />;
+    case "influencer":
+      return <IconTeam size={size} />;
+    case "qr":
+      return <IconQr size={size} />;
+    default:
+      return <IconLink size={size} />;
+  }
 }
 
 export function SourceIcon({ source, size = 22 }: { source: TrackingSource; size?: number }) {

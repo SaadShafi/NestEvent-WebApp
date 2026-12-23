@@ -3,7 +3,7 @@
 /** Shared helpers for the auth screens (verify / reset / terms / role). */
 import { takeNext } from "@/lib/auth-next";
 import { api, isApiError, type ApiError } from "@/lib/api";
-import { setMe } from "@/lib/api/session";
+import { organizerHome, setMe } from "@/lib/api/session";
 import { useNest } from "@/lib/store";
 
 const PENDING_PHONE = "nest.pendingPhone";
@@ -86,5 +86,5 @@ export async function nextAuthStep(): Promise<string> {
     if (isApiError(e) && e.status === 401) return "/auth/sign-in";
   }
   if (!useNest.getState().onboarded) return "/onboarding/interests";
-  return takeNext() ?? "/dashboard";
+  return takeNext() ?? (useNest.getState().role === "organizer" ? organizerHome() : "/dashboard");
 }

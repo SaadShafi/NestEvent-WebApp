@@ -30,6 +30,7 @@ export async function waitForPaid(orderId: string, timeoutMs = 60_000) {
     const o = await api.orders.get(orderId);
     if (o.status === "paid") return o;
     if (o.status === "expired" || o.status === "cancelled") throw new Error("This order expired before payment went through.");
+    if (o.status === "refunded") throw new Error("Your payment could not be completed and was refunded.");
     if (Date.now() > until) throw new Error("Payment is still processing. Your tickets will appear in My Tickets once it completes.");
     await new Promise((r) => setTimeout(r, 1500));
   }

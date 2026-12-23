@@ -4,11 +4,11 @@ import Image from "next/image";
 import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
 import { Suspense, useEffect, useState } from "react";
-import { api, errorMessage, toCents, type Dto, type EventListQuery } from "@/lib/api";
+import { api, errorMessage, type Dto, type EventListQuery } from "@/lib/api";
 import { orgFromApi } from "@/lib/api/mappers";
 import { loadTaxonomy } from "@/lib/api/session";
 import { categoryLabel, ingestEvents } from "@/lib/event-sync";
-import { distanceKm } from "@/lib/geo";
+import { appliedFromParams, eventQuery, filterSummary, hasFilters } from "@/lib/search-filters";
 import { useNest } from "@/lib/store";
 import type { EventItem, Organization, Person } from "@/lib/types";
 import { cn } from "@/lib/utils";
@@ -41,17 +41,9 @@ function SearchInner() {
 
   const qParam = params.get("q") ?? "";
   const catParam = (params.get("category") ?? "").toLowerCase();
-  const date = params.get("date") ?? "";
-  const min = Number(params.get("min") ?? "");
-  const max = Number(params.get("max") ?? "");
-  const dist = Number(params.get("dist") ?? "");
-  const dmin = Number(params.get("dmin") ?? 0) || 0;
-  const lat = Number(params.get("lat") ?? "");
-  const lng = Number(params.get("lng") ?? "");
-  const loc = (params.get("loc") ?? "").trim();
-  const hasPrice = params.has("min") && params.has("max") && !Number.isNaN(min) && !Number.isNaN(max);
-  const hasDist = params.has("dist") && !Number.isNaN(dist) && !Number.isNaN(lat) && !Number.isNaN(lng) && params.has("lat");
-  const filtered = hasPrice || !!date || hasDist || !!loc;
+  // BUG-05 / BUG-06: the request and the "applied" label come from the same parsed filters
+  const applied = appliedFromParams(params);
+  const filtered = hasFilters(applied);
   // "Filter Result" is a mode of Search, reached from the Filter screen's Apply button.
   const resultsMode = params.get("results") === "1";
 
@@ -77,20 +69,8 @@ function SearchInner() {
   }, [q, qParam]);
 
   // Filter-screen values in the URL narrow the event list (also on plain Search, where the filter button shows a ring).
-  const filters: EventListQuery = {};
-  if (filtered) {
-    if (hasPrice) {
-      filters.priceMin = toCents(min);
-      filters.priceMax = toCents(max);
-    }
-    if (date) filters.date = date;
-    if (hasDist && dist > 0) {
-      filters.lat = lat;
-      filters.lng = lng;
-      filters.radiusKm = Math.min(500, dist);
-    } else if (loc) filters.city = loc.split(",")[0].trim();
-  }
-  const reqKey = JSON.stringify({ tab, needle, filters, dmin: hasDist ? dmin : 0 });
+  const filters: EventListQuery = eventQuery(applied);
+  const reqKey = JSON.stringify({ tab, needle, filters });
   const results = useSearchResults(reqKey);
   const loading = results === null;
   const eventsShown = results?.events ?? [];
@@ -109,14 +89,7 @@ function SearchInner() {
   const clearFilters = () => router.replace(qParam ? `/search?q=${encodeURIComponent(qParam)}` : "/search");
 
   if (resultsMode) {
-    const summary = [
-      loc,
-      date ? new Date(`${date}T00:00`).toLocaleDateString("en-US", { month: "short", day: "numeric" }) : "",
-      hasPrice ? `$${min}–$${max}` : "",
-      params.has("dist") ? `${params.get("dmin") ?? 0}–${dist} km` : "",
-    ]
-      .filter(Boolean)
-      .join(" · ");
+    const summary = filterSummary(applied);
     const editParams = new URLSearchParams(params.toString());
     editParams.delete("results");
     const label = TABS.find((t) => t.value === tab)?.label ?? "Events";
@@ -249,27 +222,27 @@ function useSearchResults(reqKey: string): Results | null {
   const [res, setRes] = useState<Results | null>(null);
   useEffect(() => {
     let live = true;
-    const { tab, needle, filters, dmin } = JSON.parse(reqKey) as { tab: Tab; needle: string; filters: EventListQuery; dmin: number };
+    const { tab, needle, filters } = JSON.parse(reqKey) as { tab: Tab; needle: string; filters: EventListQuery };
     const empty = { key: reqKey, events: [], orgs: [], users: [] };
     const run = async (): Promise<Results> => {
+      // H1 typed search endpoints: GET /discovery/search/organizations | users | events
       if (tab === "organizations") {
-        const r = await api.discovery.search({ type: "organizations", q: needle || undefined, limit: 50 });
-        const orgs = (r.data as Dto.OrganizationDto[]).map((o) => ({ ...orgFromApi(o), following: o.following }));
+        const r = await api.discovery.searchOrganizations({ q: needle || undefined, limit: 50 });
+        const orgs = r.data.map((o) => ({ ...orgFromApi(o), following: o.following }));
         useNest.getState().upsertOrganizations(orgs);
         return { ...empty, orgs };
       }
       if (tab === "users") {
-        const r = await api.discovery.search({ type: "users", q: needle || undefined, limit: 50 });
-        return { ...empty, users: (r.data as Dto.PublicUserDto[]).map(personFromApi) };
+        const r = await api.discovery.searchUsers({ q: needle || undefined, limit: 50 });
+        return { ...empty, users: r.data.map(personFromApi) };
       }
-      const r = await api.events.list({ ...filters, q: needle || undefined, tonight: tab === "tonight" || undefined, sort: "soon", limit: 50 });
-      let list = ingestEvents(r.data);
-      // the API filters by max radius only; the Filter screen's minimum distance is applied here
-      if (dmin > 0 && filters.lat != null && filters.lng != null) {
-        const from = { lat: filters.lat, lng: filters.lng };
-        list = list.filter((e) => e.location.lat == null || e.location.lng == null || distanceKm(from, { lat: e.location.lat, lng: e.location.lng }) >= dmin);
-      }
-      return { ...empty, events: list };
+      const hasFilters = Object.keys(filters).length > 0;
+      let r: { data: Dto.EventDto[] };
+      if (tab === "tonight" && !needle && !hasFilters) r = await api.discovery.tonight({ limit: 50 });
+      else if (tab === "events" && needle && !hasFilters) r = await api.discovery.searchEvents({ q: needle, limit: 50 });
+      // filters (price, date, distance, city) and keyword-within-tonight go through the full event list query
+      else r = await api.events.list({ ...filters, q: needle || undefined, tonight: tab === "tonight" || undefined, sort: "soon", limit: 50 });
+      return { ...empty, events: ingestEvents(r.data) };
     };
     run()
       .then((r) => live && setRes(r))

@@ -15,6 +15,8 @@ export interface GeoPoint {
 export interface LocationValue extends Partial<GeoPoint> {
   address: string;
   country?: string;
+  /** ISO 3166-1 alpha-2 from the geocoder, when known. */
+  countryCode?: string;
   city?: string;
   zipcode?: string;
 }

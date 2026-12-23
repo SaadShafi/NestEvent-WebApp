@@ -22,6 +22,11 @@ export interface TokensDto {
 }
 
 export interface UserStatsDto { posts: number; followers: number; following: number }
+/** GET /discovery/countries (BUG-02). */
+export interface CountryDto {
+  code: string;
+  name: string;
+}
 export interface LocationDto {
   address?: string;
   city?: string;
@@ -30,13 +35,14 @@ export interface LocationDto {
   lat?: number;
   lng?: number;
 }
+/** Per link: a URL sets it, null removes it, a missing key leaves it unchanged (BUG-01). Never send "". */
 export interface SocialLinksDto {
-  instagram?: string;
-  x?: string;
-  youtube?: string;
-  snapchat?: string;
-  tiktok?: string;
-  website?: string;
+  instagram?: string | null;
+  x?: string | null;
+  youtube?: string | null;
+  snapchat?: string | null;
+  tiktok?: string | null;
+  website?: string | null;
 }
 
 export interface PublicUserDto {
@@ -119,8 +125,11 @@ export interface SessionDto {
   userAgent?: string;
   ip?: string;
   deviceId?: string;
+  /** X-Device-Name sent at sign-in, else derived from the user agent ("Chrome on Mac"). */
+  deviceName?: string;
   expiresAt: ISO;
   current: boolean;
+  scope?: "user" | "admin";
 }
 
 export interface DeletionStatusDto {
@@ -414,7 +423,17 @@ export interface DoorSalesConfigDto {
   tender?: "cash" | "card" | "both";
 }
 
-export interface EventTermsDto { version: number; body?: string; templateVersion?: number; customized: boolean; updatedAt?: ISO }
+export interface EventTermsDto {
+  version: number;
+  body?: string;
+  templateVersion?: number;
+  customized: boolean;
+  updatedAt?: ISO;
+  /** PUT /events/:id/terms only: the event version after the write (send it on the next PATCH). */
+  eventVersion?: number;
+}
+/** Stored event theme (PATCH /events/:id/theme, POST …/theme/extract, EventDto.theme). */
+export interface EventThemeDto { primary?: string; secondary?: string; accent?: string; onPrimary?: string; source?: "auto" | "manual" }
 
 export interface EventDto {
   id: ID;
@@ -461,7 +480,7 @@ export interface EventDto {
   attendanceLocked: boolean;
   featured: boolean;
   currency: string;
-  theme?: { primary?: string; secondary?: string; accent?: string; onPrimary?: string };
+  theme?: EventThemeDto;
   status: EventStatusDto;
   publishedAt?: ISO;
   boosted: boolean;
@@ -543,21 +562,26 @@ export interface CancellationPreviewDto {
   organizerProcessingCost: number;
   currency: string;
 }
+export type CancellationItemStatus = "pending" | "succeeded" | "failed" | "repayment_required" | "repaid" | "skipped";
 export interface CancellationItemDto {
   id: ID;
   orderId: ID;
   orderNumber?: string;
   kind: "refund" | "door_repayment" | "free_registration";
-  status: string;
+  status: CancellationItemStatus;
   amount: number;
+  refundId?: ID;
   attempts: number;
   lastError?: string;
+  /** Door repayment recorded by the organizer. */
+  repayment?: { method?: "cash" | "card" | "bank_transfer" | "other"; reference?: string; proofKey?: string; note?: string; recordedBy?: ID; recordedAt?: ISO };
 }
 export interface CancellationStatusDto {
   eventId: ID;
   status: "none" | "in_progress" | "settled";
   settledAt?: ISO;
-  counts: Record<string, number>;
+  /** Items by status (every status present, 0 when none). */
+  counts: Partial<Record<CancellationItemStatus, number>>;
   total: number;
   items: CancellationItemDto[];
 }
@@ -779,7 +803,7 @@ export interface WaitlistEntryDto {
   status: "waiting" | "offered" | "converted" | "left" | "expired";
   offeredAt?: ISO;
   offerExpiresAt?: ISO;
-  user?: { id?: ID; name?: string; avatar?: string };
+  user?: { id?: ID; name?: string; avatar?: string; email?: string };
   createdAt: ISO;
 }
 
@@ -839,6 +863,17 @@ export interface CreatePostInput {
   categories?: string[];
   visibility?: "public" | "followers";
   eventId?: ID;
+  /** BUG-03: "Create verified event post"; requires eventId (400 EVENT_REQUIRED). */
+  verified?: boolean;
+}
+/** GET /posts/verified-events (BUG-03). */
+export interface VerifiedPostEventDto {
+  eventId: ID;
+  title: string;
+  cover?: string;
+  startAt?: string;
+  endAt?: string;
+  postableUntil: string;
 }
 export interface CommentDto {
   id: ID;
@@ -984,6 +1019,14 @@ export interface TrackingLinkDto {
   label?: string;
   destination: "event_page" | "checkout" | "organization_page";
   ref: string;
+  /** Where the link is shared (reporting only); "other" when not set. */
+  channel: TrackingChannel;
+  /** Last recorded click. */
+  lastClickAt: ISO | null;
+  /** Last attributed paid order. */
+  lastOrderAt: ISO | null;
+  /** "Last Activity": the later of lastClickAt and lastOrderAt. */
+  lastActivityAt: ISO | null;
   url: string | null;
   publishable: boolean;
   deletable: boolean;
@@ -999,7 +1042,8 @@ export interface TrackingPerformanceDto extends TrackingLinkDto {
   fromDate?: string | null;
   toDate: string;
   periodStats: { clicks: number; orders: number; tickets: number; netSales: number; grossSales: number; conversion: number };
-  clicksByDay: (string | { date: string; clicks: number })[];
+  /** Days with at least one click (event-local YYYY-MM-DD), ascending. The API has no daily sales series. */
+  clicksByDay: { date: string; clicks: number }[];
 }
 export interface RecordClickResultDto { eventId: ID | null; ref: string | null; attributed: boolean }
 
@@ -1082,28 +1126,59 @@ export interface BoostDto {
   status: "pending_payment" | "pending_review" | "scheduled" | "active" | "completed" | "rejected" | "stopped" | "failed" | "cancelled";
   source: string;
   clientSecret?: string;
+  publishableKey?: string;
+  /** Package price is final (always 0). */
+  tax?: number;
   paidAt?: ISO;
   reviewNote?: string;
-  settlement?: { refundAmount: number; consumedAmount: number; unusedDays: number };
+  settlement?: { refundAmount: number; consumedAmount: number; unusedDays: number; settledAt?: ISO; refundError?: string };
+  /** Reach during the window the boost actually ran (zeros before it starts). */
+  performance?: BoostPerformanceDto;
   createdAt: ISO;
+}
+export interface BoostPerformanceDto {
+  /** Times the event was shown in discovery while boosted. */
+  impressions: number;
+  /** Event page views during the boost window. */
+  clicks: number;
+  orders: number;
+  tickets: number;
+  /** cents */
+  revenue: number;
+  /** orders / clicks × 100, one decimal */
+  conversion: number;
+  from: ISO | null;
+  to: ISO | null;
 }
 export interface BoostPackagesDto { packages: { days: number; price: number }[]; minBudget: number; currency: string }
 export interface BoostQuoteDto { durationDays: number; amount: number; currency: string; pricePerDay: number; availableDurations: number[] }
 
 export interface DoorQuoteResultDto { subtotal: number; customFeesTotal: number; total: number; currency: string }
+/** A door sale (POST /events/:id/door-sales result and GET /events/:id/door-sales rows). */
+export interface DoorSaleOrderDto {
+  id: ID;
+  orderNumber: string;
+  tender: "cash" | "card";
+  amountCollected: number;
+  receiptReference?: string;
+  total: number;
+  currency: string;
+  ticketCount: number;
+  lines?: QuoteLineDto[];
+  customFees?: OrderCustomFeeDto[];
+  customFeesTotal?: number;
+  holderName?: string;
+  buyerEmail?: string;
+  buyerPhone?: string;
+  /** Team member who sold it. */
+  operator?: { id: ID; name: string; avatar?: string };
+  deviceId?: string;
+  /** Tickets of this sale already scanned. */
+  scannedCount?: number;
+  createdAt: ISO;
+}
 export interface DoorSaleResultDto {
-  order: {
-    id: ID;
-    orderNumber: string;
-    tender: "cash" | "card";
-    amountCollected: number;
-    receiptReference?: string;
-    total: number;
-    currency: string;
-    ticketCount: number;
-    holderName?: string;
-    createdAt: ISO;
-  };
+  order: DoorSaleOrderDto;
   tickets: TicketDto[];
   replayed: boolean;
 }
@@ -1166,6 +1241,8 @@ export interface WithdrawalDto {
   holdReason?: string;
   rejectReason?: string;
   failureReason?: string;
+  stripeTransferId?: string;
+  transferredAt?: ISO;
   paidAt?: ISO;
   history: StatusChangeDto[];
   createdAt: ISO;
@@ -1178,10 +1255,26 @@ export interface DepositDto {
   currency: string;
   status: "payment_pending" | "pending_review" | "approved" | "rejected" | "refund_pending" | "refunded" | "refund_failed" | "payment_failed";
   paidAt?: ISO;
+  reviewedAt?: ISO;
   rejectReason?: string;
+  lastFailureReason?: string;
   history: StatusChangeDto[];
   createdAt: ISO;
 }
+/** GET /organizations/:orgId/stripe/balance (raw Stripe view, cents per currency). */
+export interface StripeBalanceDto { available: { amount: number; currency: string }[]; pending: { amount: number; currency: string }[] }
+export interface StripePayoutDto {
+  id: string;
+  amount: number;
+  currency: string;
+  status: "paid" | "pending" | "in_transit" | "canceled" | "failed";
+  arrivalDate: ISO;
+  createdAt: ISO;
+  method: "standard" | "instant";
+  description: string | null;
+}
+/** Stripe cursor list: pass the last id as startingAfter while hasMore. */
+export interface StripePayoutListDto { data: StripePayoutDto[]; hasMore: boolean }
 export interface CreateDepositResultDto { deposit: DepositDto; clientSecret?: string | null; publishableKey?: string | null }
 
 export interface ScannerDeviceDto {
@@ -1190,11 +1283,19 @@ export interface ScannerDeviceDto {
   userId: ID;
   authorizedUntil: ISO;
   revokedAt?: ISO;
+  revokeReason?: string;
   lastRosterAt?: ISO;
   lastSyncAt?: ISO;
   createdAt: ISO;
 }
-export interface RegisteredDeviceDto { deviceId: string; deviceKey: string; authorizedUntil: ISO; encryption: Record<string, unknown> }
+/** deviceKey is a base64 secret shown once (re-registering rotates it). */
+export interface RegisteredDeviceDto {
+  deviceId: string;
+  deviceKey: string;
+  authorizedUntil: ISO;
+  /** AES-256-GCM, key = HKDF-SHA256(deviceKey bytes, salt = eventId utf8, info = "nest-roster-v1", 32 bytes). */
+  encryption: { alg: string; kdf: string; salt: string; info: string };
+}
 export interface EncryptedRosterDto {
   alg: string;
   kdf: string;
@@ -1206,9 +1307,37 @@ export interface EncryptedRosterDto {
   generatedAt: ISO;
   ticketCount: number;
 }
+/** Decrypted EncryptedRosterDto.ciphertext. */
+export interface OfflineRosterDto {
+  version: number;
+  eventId: ID;
+  event: { title: string; startAt?: ISO; endAt?: ISO; timezone?: string };
+  /** Server time the roster was built. */
+  syncAt: ISO;
+  /** The device may scan offline until this time. */
+  authorizedUntil: ISO;
+  /** `NEST2|ticketId|eventId|code|sig`, sig = base64url(HMAC-SHA256(base64decode(key), "ticketId|eventId|code"))[0..22]. */
+  qr: { format: string; alg: string; key: string };
+  tickets: {
+    id: ID;
+    /** sha256 hex of the ticket code */
+    codeHash: string;
+    ticketTypeId: ID;
+    ticketTypeName: string;
+    holderName?: string;
+    status: string;
+    revoked: boolean;
+    refunded: boolean;
+    refundPending: boolean;
+    checkedIn: boolean;
+    validFrom?: ISO;
+    validUntil?: ISO;
+  }[];
+}
+export type OfflineScanOutcome = "accepted" | "duplicate" | "revoked" | "invalid" | "expired";
 export interface OfflineScanInput { scanId: string; code: string; scannedAt: string; sequence: number }
 export interface OfflineSyncResultDto {
-  results: { scanId: string; outcome: string; ticketId?: ID; conflictWith?: string; reason?: string; scannedAt: ISO }[];
+  results: { scanId: string; outcome: OfflineScanOutcome; ticketId?: ID; conflictWith?: string; reason?: string; scannedAt: ISO }[];
   accepted: number;
   syncAt: ISO;
 }
@@ -1216,7 +1345,7 @@ export interface ScanConflictDto {
   scanId: string;
   deviceId: string;
   ticketId?: ID;
-  outcome: string;
+  outcome: OfflineScanOutcome;
   conflictWith?: string;
   reason?: string;
   scannedAt: ISO;
@@ -1225,3 +1354,62 @@ export interface ScanConflictDto {
 
 /** Shapes the API documents as "no body"/free-form; typed loosely. */
 export type AnyRecord = Record<string, unknown>;
+
+// ---------------------------------------------------------------- routes found in the backend source (not in API-WEB.md)
+
+export interface UserEventCardDto {
+  id: ID;
+  title: string;
+  slug?: string;
+  cover?: string;
+  startAt: ISO;
+  endAt?: ISO;
+  timezone?: string;
+  venueName?: string;
+  city?: string;
+  category?: string;
+  status: string;
+  organizationId?: ID;
+  priceFrom?: number;
+  currency?: string;
+  past: boolean;
+}
+
+export interface MyTeamInviteDto {
+  id: ID;
+  organizationId: ID;
+  organizationName: string;
+  organizationLogo?: string;
+  organizationVerified: boolean;
+  role: "event_manager" | "door_manager";
+  eventIds: ID[];
+  canSellAtDoor: boolean;
+  invitedByName?: string;
+  status: "pending";
+  expiresAt: ISO;
+  createdAt: ISO;
+}
+
+export interface BoostSummaryDto {
+  total: number;
+  active: number;
+  pending: number;
+  /** cents */
+  spent: number;
+  /** Sum over every boost that ran (from/to = earliest start / latest end). */
+  performance: BoostPerformanceDto;
+}
+
+export type TrackingChannel =
+  | "instagram"
+  | "tiktok"
+  | "snapchat"
+  | "facebook"
+  | "x"
+  | "youtube"
+  | "email"
+  | "sms"
+  | "website"
+  | "influencer"
+  | "qr"
+  | "other";

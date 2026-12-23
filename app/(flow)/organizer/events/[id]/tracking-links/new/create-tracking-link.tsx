@@ -4,16 +4,16 @@ import Image from "next/image";
 import { useRouter } from "next/navigation";
 import { useMemo, useState } from "react";
 import { api, errorMessage, isApiError } from "@/lib/api";
-import { TRACKING_SOURCES } from "@/lib/marketing";
+import { TRACKING_CHANNELS, type TrackingChannel } from "@/lib/marketing";
 import { useNest } from "@/lib/store";
-import type { EventItem, TrackingSource } from "@/lib/types";
+import type { EventItem } from "@/lib/types";
 import { cn } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
 import { Field, Input } from "@/components/ui/form";
 import { Modal } from "@/components/ui/primitives";
 import { useToast } from "@/components/ui/toast";
 import { OpsPage, OpsTitle } from "../../_lib/ops-ui";
-import { EventMiniCard, SourceIcon } from "../../_lib/marketing-ui";
+import { ChannelIcon, EventMiniCard } from "../../_lib/marketing-ui";
 import { InfoNote } from "../../../new/_lib/wizard-ui";
 
 /** Figma "Create Tracking Link": event (changeable), Link Name, Source / Destination tiles → Create Tracking Link. */
@@ -32,11 +32,11 @@ function Form({ event }: { event: EventItem }) {
   );
   const [busy, setBusy] = useState(false);
   const [name, setName] = useState("");
-  const [source, setSource] = useState<TrackingSource | null>(null);
+  const [source, setSource] = useState<TrackingChannel | null>(null);
   const [picker, setPicker] = useState(false);
   const [error, setError] = useState<string>();
 
-  // POST /organizations/:orgId/tracking-links { eventId, campaign, label (channel), destination }
+  // POST /organizations/:orgId/tracking-links { eventId, campaign, channel, destination }
   const create = async () => {
     if (!name.trim()) return setError("Give the link a name");
     if (!source) return setError("Pick where you'll share this link");
@@ -45,7 +45,7 @@ function Form({ event }: { event: EventItem }) {
       const link = await api.trackingLinks.create(event.organizationId, {
         eventId: event.id,
         campaign: name.trim(),
-        label: source,
+        channel: source,
         destination: "event_page",
       });
       toast("Tracking link created", "success");
@@ -81,7 +81,7 @@ function Form({ event }: { event: EventItem }) {
       </Field>
       <Field label="Source / Destination">
         <div className="grid grid-cols-3 gap-3">
-          {TRACKING_SOURCES.map((s) => {
+          {TRACKING_CHANNELS.map(({ value: s, label }) => {
             const on = s === source;
             return (
               <button
@@ -98,9 +98,9 @@ function Form({ event }: { event: EventItem }) {
                 )}
               >
                 <span className={on ? "text-accent" : "text-text"}>
-                  <SourceIcon source={s} size={24} />
+                  <ChannelIcon channel={s} size={24} />
                 </span>
-                {s}
+                {label}
               </button>
             );
           })}

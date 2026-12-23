@@ -22,6 +22,7 @@ import {
   WithdrawBlockers,
   WithdrawModal,
   payoutStatusText,
+  StripePayoutsSection,
   useStripeReturn,
   type TxTab,
 } from "./_components/wallet-ui";
@@ -154,6 +155,9 @@ function Wallet() {
           </div>
         </div>
       )}
+
+      {/* Stripe Express balance + latest bank payouts (owner, connected account) */}
+      {isOwner && wallet.payoutAccount.connected && <StripePayoutsSection orgId={orgId} preview={3} viewAllHref="/organizer/wallet/transactions?tab=payouts" />}
 
       {/* History preview */}
       <div className="flex flex-col gap-4">

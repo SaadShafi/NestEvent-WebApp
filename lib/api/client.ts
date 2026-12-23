@@ -36,14 +36,22 @@ export class ApiError extends Error {
   code: string;
   details?: unknown;
   requestId?: string;
-  constructor(status: number, code: string, message: string, details?: unknown, requestId?: string) {
+  /** BUG-10: 400 VALIDATION_ERROR field path → one friendly message, e.g. { "location.city": "City is required" }. */
+  fields?: Record<string, string>;
+  constructor(status: number, code: string, message: string, details?: unknown, requestId?: string, fields?: Record<string, string>) {
     super(message);
     this.name = "ApiError";
     this.status = status;
     this.code = code;
     this.details = details;
     this.requestId = requestId;
+    this.fields = fields;
   }
+}
+
+/** Field errors from an API error (`error.fields`), keyed by field path; {} when there are none. */
+export function apiFieldErrors(e: unknown): Record<string, string> {
+  return e instanceof ApiError && e.fields && typeof e.fields === "object" ? { ...e.fields } : {};
 }
 
 export const isApiError = (e: unknown, code?: string): e is ApiError =>
@@ -241,6 +249,7 @@ async function request<T>(method: string, path: string, opts: RequestOptions = {
       err.message ?? `Request failed (${res.status})`,
       err.details,
       err.requestId,
+      err.fields,
     );
   }
   return (opts.raw ? { data: json.data, pagination: json.pagination ?? {} } : json.data) as T;

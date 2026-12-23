@@ -1,17 +1,22 @@
 "use client";
 
+import Link from "next/link";
 import { usePathname, useRouter, useSearchParams } from "next/navigation";
 import { useEffect, useRef, useState, type ReactNode, type SVGProps } from "react";
 import { api, errorMessage, fromCents, isApiError, newIdempotencyKey, toCents } from "@/lib/api";
-import type { WalletDto } from "@/lib/api/types";
+import type { DepositDto, StatusChangeDto, WalletDto, WithdrawalDto } from "@/lib/api/types";
 import { money } from "@/lib/data";
 import { cn } from "@/lib/utils";
 import {
+  DEPOSIT_STATUS,
   parseMoney,
   sanitizeAmount,
   signedAmount,
+  STRIPE_PAYOUT_STATUS,
   transactionTime,
   useActiveOrg,
+  useStripePayouts,
+  WITHDRAWAL_STATUS,
   withdrawReasons,
   type CardBrand,
   type WalletTransaction,
@@ -241,7 +246,8 @@ export function CancelWithdrawalButton({ id, onDone }: { id: string; onDone: () 
     <button
       type="button"
       disabled={busy}
-      onClick={async () => {
+      onClick={async (e) => {
+        e.stopPropagation();
         setBusy(true);
         try {
           await api.withdrawals.cancel(id);
@@ -260,11 +266,30 @@ export function CancelWithdrawalButton({ id, onDone }: { id: string; onDone: () 
   );
 }
 
-/** Avatar + name/role on the left, signed amount + time on the right. */
+/** Avatar + name/role on the left, signed amount + time on the right. Withdrawal / deposit rows open their detail. */
 export function TransactionRow({ tx, action }: { tx: WalletTransaction; action?: ReactNode }) {
   const positive = tx.amount >= 0;
+  const [open, setOpen] = useState(false);
+  const clickable = !!tx.detail;
   return (
-    <div className="flex items-center gap-3 rounded-[22px] px-2 py-3 transition hover:bg-surface-2 sm:gap-4 sm:px-3">
+    <>
+    <div
+      role={clickable ? "button" : undefined}
+      tabIndex={clickable ? 0 : undefined}
+      onClick={clickable ? () => setOpen(true) : undefined}
+      onKeyDown={
+        clickable
+          ? (e) => {
+              if (e.target !== e.currentTarget) return;
+              if (e.key === "Enter" || e.key === " ") {
+                e.preventDefault();
+                setOpen(true);
+              }
+            }
+          : undefined
+      }
+      className={cn("flex items-center gap-3 rounded-[22px] px-2 py-3 transition hover:bg-surface-2 sm:gap-4 sm:px-3", clickable && "cursor-pointer")}
+    >
       {tx.avatar ? (
         <Avatar src={tx.avatar} alt={tx.name} size={44} />
       ) : (
@@ -283,6 +308,181 @@ export function TransactionRow({ tx, action }: { tx: WalletTransaction; action?:
         <p className="text-[11px] text-dim sm:text-xs">{transactionTime(tx.at)}</p>
         {action}
       </div>
+    </div>
+    {tx.detail && <RequestDetailModal open={open} onClose={() => setOpen(false)} detail={tx.detail} />}
+    </>
+  );
+}
+
+/* ------------------------------------------------------------------ */
+/* Withdrawal / deposit detail with status history */
+/* ------------------------------------------------------------------ */
+
+const statusText = (kind: "withdrawal" | "deposit", status: string) =>
+  (kind === "withdrawal" ? (WITHDRAWAL_STATUS as Record<string, string>)[status] : (DEPOSIT_STATUS as Record<string, string>)[status]) ??
+  status.replace(/_/g, " ").replace(/^\w/, (c) => c.toUpperCase());
+
+const fullTime = (iso?: string) =>
+  iso ? new Date(iso).toLocaleString("en-US", { month: "short", day: "numeric", year: "numeric", hour: "numeric", minute: "2-digit" }) : "";
+
+/** GET /withdrawals/:id or GET /deposits/:id → amount, status, reasons and the status history. */
+export function RequestDetailModal({ open, onClose, detail }: { open: boolean; onClose: () => void; detail: { kind: "withdrawal" | "deposit"; id: string } }) {
+  const [state, setState] = useState<{ id: string; data?: WithdrawalDto | DepositDto; error?: string } | null>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    let alive = true;
+    (detail.kind === "withdrawal" ? api.withdrawals.get(detail.id) : api.deposits.get(detail.id)).then(
+      (data) => alive && setState({ id: detail.id, data }),
+      (e) => alive && setState({ id: detail.id, error: errorMessage(e) }),
+    );
+    return () => {
+      alive = false;
+    };
+  }, [open, detail.kind, detail.id]);
+
+  const cur = state?.id === detail.id ? state : null;
+  const d = cur?.data;
+  const w = detail.kind === "withdrawal" ? (d as WithdrawalDto | undefined) : undefined;
+  const dep = detail.kind === "deposit" ? (d as DepositDto | undefined) : undefined;
+  const reason = w ? w.holdReason || w.rejectReason || w.failureReason : dep ? dep.rejectReason || dep.lastFailureReason : undefined;
+  const history: StatusChangeDto[] = [...(d?.history ?? [])].sort((a, b) => b.at.localeCompare(a.at));
+  const rows: [string, string][] = d
+    ? [
+        ["Requested", fullTime(d.createdAt)],
+        ...(w?.transferredAt ? ([["Sent to bank", fullTime(w.transferredAt)]] as [string, string][]) : []),
+        ...(d.paidAt ? ([[detail.kind === "withdrawal" ? "Paid" : "Card charged", fullTime(d.paidAt)]] as [string, string][]) : []),
+        ...(dep?.reviewedAt ? ([["Reviewed", fullTime(dep.reviewedAt)]] as [string, string][]) : []),
+        ...(w?.allocations?.length ? ([["From events", `${w.allocations.length} event${w.allocations.length === 1 ? "" : "s"}`]] as [string, string][]) : []),
+        ["Reference", d.id],
+      ]
+    : [];
+
+  return (
+    <Modal open={open} onClose={onClose} title={detail.kind === "withdrawal" ? "Withdrawal" : "Marketing deposit"}>
+      {!cur ? (
+        <WalletLoading />
+      ) : !d ? (
+        <p className="text-sm text-danger">{cur.error}</p>
+      ) : (
+        <div className="flex flex-col gap-5">
+          <div className="rounded-[22px] bg-surface-2 px-5 py-4">
+            <p className="text-xs text-dim">{statusText(detail.kind, d.status)}</p>
+            <p className={cn("font-display text-[28px] font-bold", detail.kind === "withdrawal" ? "text-text" : "text-accent")}>{money(fromCents(d.amount))}</p>
+            {reason && <p className="mt-1 text-sm text-danger">{reason}</p>}
+          </div>
+          <dl className="flex flex-col gap-2 text-sm">
+            {rows.map(([k, v]) => (
+              <div key={k} className="flex justify-between gap-4">
+                <dt className="text-muted">{k}</dt>
+                <dd className="min-w-0 truncate text-right text-text">{v}</dd>
+              </div>
+            ))}
+          </dl>
+          {history.length > 0 && (
+            <div className="flex flex-col gap-3">
+              <h3 className="text-[15px] font-semibold text-text">Status history</h3>
+              <ol className="flex flex-col gap-3 border-l border-white/10 pl-4">
+                {history.map((h, i) => (
+                  <li key={`${h.status}-${h.at}-${i}`} className="relative flex flex-col">
+                    <span className={cn("absolute -left-[21px] top-1.5 h-2.5 w-2.5 rounded-full", i === 0 ? "bg-accent" : "bg-surface-3")} />
+                    <span className="text-sm font-medium text-text">{statusText(detail.kind, h.status)}</span>
+                    <span className="text-xs text-dim">{fullTime(h.at)}</span>
+                    {h.reason && <span className="text-xs text-muted">{h.reason}</span>}
+                  </li>
+                ))}
+              </ol>
+            </div>
+          )}
+        </div>
+      )}
+    </Modal>
+  );
+}
+
+/* ------------------------------------------------------------------ */
+/* Stripe Express balance + payouts (owner, connected account) */
+/* ------------------------------------------------------------------ */
+
+const PAYOUT_TONE: Record<string, string> = {
+  paid: "text-success",
+  failed: "text-danger",
+  canceled: "text-dim",
+};
+
+const sumCurrency = (list: { amount: number; currency: string }[] | undefined) =>
+  (list ?? []).map((b) => `${money(fromCents(b.amount))}${b.currency && b.currency !== "USD" ? ` ${b.currency}` : ""}`).join(" + ") || money(0);
+
+/**
+ * Raw Stripe view of the connected payout account: GET /stripe/balance and /stripe/payouts.
+ * `preview` shows the newest few with a link to the full list.
+ */
+export function StripePayoutsSection({ orgId, preview, viewAllHref }: { orgId: string | null; preview?: number; viewAllHref?: string }) {
+  const toast = useToast();
+  const data = useStripePayouts(orgId, preview ?? 20);
+  if (!orgId) return null;
+  if (data.loading) return <WalletLoading />;
+  if (data.error) {
+    // not connected yet / Stripe switched off: the payout account row already explains what to do
+    if (isApiError(data.error, "STRIPE_NOT_CONNECTED")) return null;
+    return <p className="rounded-[20px] bg-surface-2 px-5 py-4 text-sm text-dim">{payoutError(data.error)}</p>;
+  }
+  const rows = preview ? data.payouts.slice(0, preview) : data.payouts;
+  return (
+    <div className="flex flex-col gap-3">
+      <div className="flex items-center justify-between gap-3">
+        <h2 className="text-lg font-semibold text-text">Bank payouts</h2>
+        {viewAllHref && data.payouts.length > 0 && (
+          <Link href={viewAllHref} className="shrink-0 text-sm font-medium text-accent hover:underline">
+            View all
+          </Link>
+        )}
+      </div>
+      {data.balance && (
+        <div className="grid grid-cols-2 gap-3">
+          <div className="flex flex-col gap-1 rounded-[20px] bg-surface-2 px-4 py-3">
+            <span className="text-xs text-muted">On Stripe · available</span>
+            <span className="truncate text-[18px] font-semibold text-text">{sumCurrency(data.balance.available)}</span>
+          </div>
+          <div className="flex flex-col gap-1 rounded-[20px] bg-surface-2 px-4 py-3">
+            <span className="text-xs text-muted">On Stripe · pending</span>
+            <span className="truncate text-[18px] font-semibold text-text">{sumCurrency(data.balance.pending)}</span>
+          </div>
+        </div>
+      )}
+      {rows.length === 0 ? (
+        <EmptyState title="No payouts yet" sub="Money Stripe sends to your bank account shows up here." />
+      ) : (
+        <div className="flex flex-col">
+          {rows.map((p) => (
+            <div key={p.id} className="flex items-center gap-3 rounded-[22px] px-2 py-3 transition hover:bg-surface-2 sm:gap-4 sm:px-3">
+              <span className="grid h-11 w-11 shrink-0 place-items-center rounded-full bg-accent/15 text-accent">
+                <IconBank size={18} />
+              </span>
+              <div className="min-w-0 flex-1">
+                <p className="truncate text-[15px] font-semibold text-text">{p.description || (p.method === "instant" ? "Instant payout" : "Bank payout")}</p>
+                <p className={cn("truncate text-xs", PAYOUT_TONE[p.status] ?? "text-dim")}>
+                  {STRIPE_PAYOUT_STATUS[p.status] ?? p.status}
+                  <span className="text-dim"> · arrives {new Date(p.arrivalDate).toLocaleDateString("en-US", { month: "short", day: "numeric", year: "numeric" })}</span>
+                </p>
+              </div>
+              <div className="shrink-0 text-right">
+                <p className={cn("text-[15px] font-semibold sm:text-base", p.status === "failed" || p.status === "canceled" ? "text-dim line-through" : "text-text")}>
+                  {money(fromCents(p.amount))}
+                </p>
+                <p className="text-[11px] text-dim sm:text-xs">{transactionTime(p.createdAt)}</p>
+              </div>
+            </div>
+          ))}
+        </div>
+      )}
+      {!preview && data.hasMore && (
+        <div className="flex justify-center">
+          <Button variant="ghost" size="sm" loading={data.loadingMore} onClick={() => data.loadMore().catch((e) => toast(payoutError(e), "error"))}>
+            Load more
+          </Button>
+        </div>
+      )}
     </div>
   );
 }

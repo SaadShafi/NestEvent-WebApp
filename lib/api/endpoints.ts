@@ -33,6 +33,8 @@ export const auth = {
     http.post<T.AuthResultDto>("/auth/login", b, { noAuth: true }),
   logout: (refreshToken?: string) => http.post<T.OkDto>("/auth/logout", { refreshToken }),
   logoutAll: () => http.post<T.OkDto>("/auth/logout-all"),
+  /** Sign out every other session, keep this one. */
+  logoutOthers: () => http.post<{ ok: boolean; revoked: number }>("/auth/logout-others"),
   me: () => http.get<T.MeDto>("/auth/me"),
   refresh: (refreshToken: string, deviceId?: string) =>
     http.post<T.TokensDto>("/auth/refresh", { refreshToken, deviceId }, { noAuth: true }),
@@ -106,6 +108,8 @@ export const users = {
     http.get<{ name: string; available: boolean; suggestions: string[] }>("/users/display-name/check", { query: { name } }),
   search: (q: Page & { q?: string }) => http.list<T.PublicUserDto>("/users/search", q),
   get: (id: string) => http.get<T.PublicUserDto>(`/users/${e(id)}`),
+  /** Events a user attends ("Joined Events"). */
+  events: (id: string, q?: Page & { scope?: "upcoming" | "past" }) => http.list<T.UserEventCardDto>(`/users/${e(id)}/events`, q),
   block: (id: string) => http.post<T.OkDto>(`/users/${e(id)}/block`),
   unblock: (id: string) => http.del<T.OkDto>(`/users/${e(id)}/block`),
 };
@@ -122,6 +126,8 @@ export const taxonomy = {
   list: (kind: TaxonomyKind) => http.get<T.TaxonomyItemDto[]>(`/taxonomy/${kind}`, { noAuth: true }),
 };
 export const meta = { contract: () => http.get<T.ContractDto>("/meta/contract", { noAuth: true }) };
+/** Socket.IO /realtime contract (event names and payload schemas). */
+export const realtimeMeta = { contract: () => http.get<T.AnyRecord>("/meta/realtime", { noAuth: true }) };
 export const payments = {
   config: () =>
     http.get<{ provider: string; enabled: boolean; publishableKey: string | null; paymentMethods: string[]; wallets: string[] }>(
@@ -132,6 +138,8 @@ export const payments = {
 
 // ---------------------------------------------------------------- Discovery (8)
 export const discovery = {
+  /** BUG-02: Country dropdown; send `code` or `name` as location.country. */
+  countries: () => http.get<T.CountryDto[]>("/discovery/countries", { noAuth: true }),
   categories: () => http.get<string[]>("/discovery/categories", { noAuth: true }),
   interests: () => http.get<string[]>("/discovery/interests", { noAuth: true }),
   featured: (q?: Page) => http.list<T.EventDto>("/discovery/featured", q, { noAuth: true }),
@@ -140,6 +148,9 @@ export const discovery = {
   search: (q: Page & { type?: "events" | "organizations" | "users"; q?: string; lat?: number; lng?: number }) =>
     http.list<T.EventDto | T.OrganizationDto | T.PublicUserDto>("/discovery/search", q),
   tonight: (q?: Page & { lat?: number; lng?: number }) => http.list<T.EventDto>("/discovery/tonight", q, { noAuth: true }),
+  searchEvents: (q: Page & { q?: string; lat?: number; lng?: number }) => http.list<T.EventDto>("/discovery/search/events", q),
+  searchOrganizations: (q: Page & { q?: string }) => http.list<T.OrganizationDto>("/discovery/search/organizations", q),
+  searchUsers: (q: Page & { q?: string }) => http.list<T.PublicUserDto>("/discovery/search/users", q),
   topOrganizers: () => http.get<T.OrganizationDto[]>("/discovery/top-organizers", { noAuth: true }),
 };
 
@@ -156,6 +167,8 @@ export interface EventListQuery extends Page {
   lat?: number;
   lng?: number;
   radiusKm?: number;
+  /** Minimum distance in km (requires lat/lng). */
+  radiusMinKm?: number;
   organizationId?: string;
   tonight?: boolean;
   free?: boolean;
@@ -190,8 +203,8 @@ export const events = {
     http.post<T.OkDto>(`/events/${e(id)}/view`, b),
   setTerms: (id: string, body: string) => http.put<T.EventTermsDto>(`/events/${e(id)}/terms`, { body }),
   setTheme: (id: string, b: { primary?: string; secondary?: string; accent?: string; onPrimary?: string }) =>
-    http.patch<T.AnyRecord>(`/events/${e(id)}/theme`, b),
-  extractTheme: (id: string) => http.post<T.AnyRecord>(`/events/${e(id)}/theme/extract`),
+    http.patch<T.EventThemeDto>(`/events/${e(id)}/theme`, b),
+  extractTheme: (id: string) => http.post<T.EventThemeDto>(`/events/${e(id)}/theme/extract`),
   aiContent: (id: string, prompt: string, apply?: boolean) =>
     http.post<{ caption?: string; tagline?: string; hashtags?: string[] }>(`/events/${e(id)}/ai/content`, { prompt, apply }),
   aiFlyer: (id: string, b: { prompt: string; size?: "1024x1024" | "1024x1536" | "1536x1024"; apply?: boolean }) =>
@@ -237,9 +250,11 @@ export const events = {
   invite: (id: string, invites: { userId?: string; email?: string; phone?: string }[]) =>
     http.post<T.AnyRecord>(`/events/${e(id)}/invites`, { invites }),
   revokeInvite: (id: string, inviteId: string) => http.del<T.OkDto>(`/events/${e(id)}/invites/${e(inviteId)}`),
+  /** RespondInviteDto is `{ accept }` only (forbidNonWhitelisted: extra keys 400). */
   respondInvite: (id: string, accept: boolean) =>
-    http.post<T.OkDto>(`/events/${e(id)}/invites/respond`, { accept, response: accept ? "accept" : "decline" }),
-  acceptInviteToken: (token: string) => http.post<T.AnyRecord>(`/events/invites/accept/${e(token)}`),
+    http.post<{ ok: boolean; eventId: string; status: "accepted" | "declined" }>(`/events/${e(id)}/invites/respond`, { accept }),
+  acceptInviteToken: (token: string) =>
+    http.post<{ ok: boolean; eventId: string; status: "accepted" | "declined" }>(`/events/invites/accept/${e(token)}`),
 };
 
 // ---------------------------------------------------------------- Orders & checkout (17)
@@ -342,9 +357,9 @@ export const organizations = {
     http.get<T.StripeStatusDto>(`/organizations/${e(orgId)}/stripe/status`, { query: { refresh: refresh || undefined } }),
   stripeOnboardingLink: (orgId: string) => http.post<{ url: string; expiresAt: string }>(`/organizations/${e(orgId)}/stripe/onboarding-link`),
   stripeDashboardLink: (orgId: string) => http.post<{ url: string }>(`/organizations/${e(orgId)}/stripe/dashboard-link`),
-  stripeBalance: (orgId: string) => http.get<T.AnyRecord>(`/organizations/${e(orgId)}/stripe/balance`),
+  stripeBalance: (orgId: string) => http.get<T.StripeBalanceDto>(`/organizations/${e(orgId)}/stripe/balance`),
   stripePayouts: (orgId: string, q?: { limit?: number; startingAfter?: string }) =>
-    http.get<T.AnyRecord>(`/organizations/${e(orgId)}/stripe/payouts`, { query: q }),
+    http.get<T.StripePayoutListDto>(`/organizations/${e(orgId)}/stripe/payouts`, { query: q }),
 
   members: (orgId: string) => http.get<T.MemberDto[]>(`/organizations/${e(orgId)}/members`),
   inviteMember: (orgId: string, b: {
@@ -382,6 +397,11 @@ export const teamInvites = {
   preview: (token: string) => http.post<T.TeamInvitePreviewDto>("/team-invites/preview", { token }, { noAuth: true }),
   accept: (token: string) =>
     http.post<{ organizationId: string; memberId: string; role: T.OrgRole }>("/team-invites/accept", { token }),
+  /** Pending invitations sent to my verified email (in-app list). */
+  mine: () => http.get<T.MyTeamInviteDto[]>("/users/me/team-invites"),
+  acceptById: (inviteId: string) =>
+    http.post<{ organizationId: string; memberId: string; role: T.OrgRole }>(`/team-invites/${e(inviteId)}/accept`),
+  declineById: (inviteId: string) => http.post<T.AnyRecord>(`/team-invites/${e(inviteId)}/decline`),
 };
 
 // ---------------------------------------------------------------- Social (35)
@@ -408,7 +428,10 @@ export const social = {
   feed: (q?: Cursor & { tab?: "foryou" | "following"; hashtag?: string; eventId?: string }) => http.list<T.PostDto>("/posts/feed", q),
   saved: (q?: Page) => http.list<T.PostDto>("/posts/saved", q),
   userPosts: (userId: string, q?: Page) => http.list<T.PostDto>(`/users/${e(userId)}/posts`, q),
+  orgPosts: (orgId: string, q?: Page) => http.list<T.PostDto>(`/organizations/${e(orgId)}/posts`, q),
   createPost: (b: T.CreatePostInput) => http.post<T.PostDto>("/posts", b),
+  /** BUG-03: events I can make a verified event post about; empty = disable "Create verified event post". */
+  verifiedEvents: () => http.get<T.VerifiedPostEventDto[]>("/posts/verified-events"),
   post: (id: string) => http.get<T.PostDto>(`/posts/${e(id)}`),
   updatePost: (id: string, b: { caption?: string; location?: string; visibility?: "public" | "followers"; hashtags?: string[] }) =>
     http.patch<T.PostDto>(`/posts/${e(id)}`, b),
@@ -450,6 +473,8 @@ export const notifications = {
   read: (id: string) => http.post<T.OkDto>(`/notifications/${e(id)}/read`),
   readAll: () => http.post<T.OkDto>("/notifications/read-all"),
   preferences: () => http.get<{ pushEnabled?: boolean; notificationPrefs?: Record<string, boolean> }>("/notifications/preferences"),
+  /** Every notification type with its audience and data keys (for the preferences screen). */
+  types: () => http.get<{ type: string; audience?: string; label?: string; description?: string; dataKeys?: string[]; [k: string]: unknown }[]>("/notifications/types"),
   updatePreferences: (b: T.MeDto["settings"]) => http.patch<T.AnyRecord>("/notifications/preferences", b),
 };
 
@@ -477,14 +502,17 @@ export const promoCodes = {
 
 // ---------------------------------------------------------------- Tracking links (7 browser-callable)
 export const trackingLinks = {
-  list: (orgId: string, q?: Page & { eventId?: string; q?: string; sort?: "recent" | "clicks" | "revenue" }) =>
+  list: (orgId: string, q?: Page & { eventId?: string; q?: string; sort?: "recent" | "clicks" | "revenue" | "sales" | "activity"; channel?: T.TrackingChannel; from?: string; to?: string }) =>
     http.list<T.TrackingLinkDto>(`/organizations/${e(orgId)}/tracking-links`, q),
-  create: (orgId: string, b: { eventId: string; campaign: string; label?: string; destination?: T.TrackingLinkDto["destination"]; ref?: string }) =>
+  create: (orgId: string, b: { eventId: string; campaign: string; label?: string; destination?: T.TrackingLinkDto["destination"]; ref?: string; channel?: T.TrackingChannel }) =>
     http.post<T.TrackingLinkDto>(`/organizations/${e(orgId)}/tracking-links`, b),
   performance: (id: string, period: "7d" | "30d" | "90d" | "all" = "30d") =>
     http.get<T.TrackingPerformanceDto>(`/tracking-links/${e(id)}`, { query: { period } }),
   remove: (id: string) => http.del<T.OkDto>(`/tracking-links/${e(id)}`),
   activate: (id: string) => http.post<T.TrackingLinkDto>(`/tracking-links/${e(id)}/activate`),
+  /** Rename / re-label / re-channel; ref and URL stay the same. */
+  update: (id: string, b: { campaign?: string; label?: string; channel?: T.TrackingChannel }) =>
+    http.patch<T.TrackingLinkDto>(`/tracking-links/${e(id)}`, b),
   deactivate: (id: string) => http.post<T.TrackingLinkDto>(`/tracking-links/${e(id)}/deactivate`),
   /** Web landing /e/:slug?ref= records the click and returns the ref to keep for checkout. */
   recordClick: (eventSlug: string, ref?: string) =>
@@ -512,6 +540,7 @@ export const boosts = {
   cancel: (id: string) => http.post<T.BoostDto>(`/boosts/${e(id)}/cancel`),
   list: (orgId: string, q?: Page & { status?: T.BoostDto["status"]; eventId?: string }) =>
     http.list<T.BoostDto>(`/organizations/${e(orgId)}/boosts`, q),
+  summary: (orgId: string) => http.get<T.BoostSummaryDto>(`/organizations/${e(orgId)}/boosts/summary`),
   create: (orgId: string, b: { eventId: string; durationDays: number; funding: "wallet" | "card"; startMode?: "immediately" | "scheduled"; startAt?: string }, key?: string) =>
     http.post<T.BoostDto>(`/organizations/${e(orgId)}/boosts`, b, { headers: idem(key) }),
 };
@@ -528,6 +557,9 @@ export const doorSales = {
     deviceId?: string;
   }, key?: string) => http.post<T.DoorSaleResultDto>(`/events/${e(eventId)}/door-sales`, b, { headers: idem(key) }),
   summary: (eventId: string) => http.get<T.SalesSummaryDto>(`/events/${e(eventId)}/sales-summary`),
+  /** Past door sales of the event, newest first. */
+  list: (eventId: string, q?: Page & { tender?: "cash" | "card"; operatorId?: string; q?: string }) =>
+    http.list<T.DoorSaleOrderDto>(`/events/${e(eventId)}/door-sales`, q),
 };
 
 // ---------------------------------------------------------------- Wallet (2 + cancellation in events), withdrawals (4), deposits (3)

@@ -59,7 +59,7 @@ export async function logout() {
 }
 
 /** GET /organizations/me → myOrgs (+ organizations cache). Picks an active org if none. */
-export async function loadMyOrganizations() {
+export async function loadMyOrganizations(opts: { strict?: boolean } = {}) {
   if (!tokens.access && !tokens.refresh) return [];
   try {
     const orgs = await api.organizations.mine();
@@ -69,8 +69,24 @@ export async function loadMyOrganizations() {
     const activeOrgId = st.activeOrgId && myOrgs.some((o) => o.id === st.activeOrgId) ? st.activeOrgId : (myOrgs[0]?.id ?? null);
     useNest.setState({ myOrgs, activeOrgId });
     return orgs;
-  } catch {
+  } catch (e) {
+    if (opts.strict) throw e;
     return [];
+  }
+}
+
+/** BUG-04: an organizer with no organization starts at Create Organization; otherwise the dashboard. */
+export const organizerHomePath = (orgCount: number) => (orgCount > 0 ? "/dashboard" : "/organizer/organization/new");
+
+/**
+ * Where "Become Organizer", Switch Role and sign-in send an organizer (GET /organizations/me).
+ * If the list can't be loaded, the dashboard is the safe choice (it never hides an existing organization).
+ */
+export async function organizerHome(): Promise<string> {
+  try {
+    return organizerHomePath((await loadMyOrganizations({ strict: true })).length);
+  } catch {
+    return "/dashboard";
   }
 }
 

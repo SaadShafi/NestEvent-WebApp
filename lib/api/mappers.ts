@@ -2,6 +2,7 @@
  * Converts between API DTOs (cents, ISO UTC, snake_case enums) and the UI types in lib/types.ts
  * (dollars, local date + time strings, the app's own enums), so screens keep their design.
  */
+import { socialsFromApi } from "../socials";
 import { fromCents, toCents } from "./client";
 import type * as T from "./types";
 import type {
@@ -415,7 +416,7 @@ export function userFromApi(u: T.MeDto | T.PublicUserDto, role?: User["role"]): 
     title: u.title,
     bio: u.bio,
     location: u.location ? { address: u.location.address ?? u.location.city ?? "", ...u.location } : undefined,
-    social: u.socials,
+    social: socialsFromApi(u.socials),
     interests: u.interests,
     verified: u.verified,
     role: role ?? (me.preferredMode === "host" ? "organizer" : "guest"),
@@ -434,7 +435,7 @@ export function orgFromApi(o: T.OrganizationDto, team?: T.MemberDto[]): Organiza
     cover: o.cover,
     email: o.email,
     phone: o.phone,
-    social: o.socials,
+    social: socialsFromApi(o.socials),
     location: o.location ? { address: o.location.address ?? o.location.city ?? "", ...o.location } : undefined,
     rating: o.rating?.avg ?? undefined,
     ratingCount: fmtCount(o.rating?.count),
@@ -651,19 +652,36 @@ export function promoToApi(p: PromoCode, eventId: string, tz = localTz()): T.Pro
   };
 }
 
-export function trackingFromApi(l: T.TrackingLinkDto): TrackingLink & { active: boolean; deletable: boolean; publishable: boolean; ref: string } {
-  const label = (l.label ?? "").trim();
-  const sources: TrackingLink["source"][] = ["Instagram", "TikTok", "Snapchat", "Share", "Community", "Email", "Message", "Link", "Other"];
+/** API channel → closest legacy UI source (icon fallback for TrackingLink.source). */
+const CHANNEL_SOURCE: Partial<Record<T.TrackingChannel, TrackingLink["source"]>> = {
+  instagram: "Instagram",
+  tiktok: "TikTok",
+  snapchat: "Snapchat",
+  email: "Email",
+  sms: "Message",
+  website: "Link",
+  influencer: "Community",
+  facebook: "Share",
+  x: "Share",
+  youtube: "Share",
+};
+
+export function trackingFromApi(
+  l: T.TrackingLinkDto,
+): TrackingLink & { active: boolean; deletable: boolean; publishable: boolean; ref: string; channel: T.TrackingChannel; label: string } {
+  const channel = l.channel ?? "other";
   return {
     id: l.id,
     name: l.campaign,
-    source: sources.find((s) => s.toLowerCase() === label.toLowerCase()) ?? "Other",
+    source: CHANNEL_SOURCE[channel] ?? "Other",
+    channel,
+    label: (l.label ?? "").trim(),
     url: l.url ?? "",
     clicks: l.stats?.clicks ?? 0,
     sales: l.stats?.orders ?? 0,
     revenue: fromCents(l.stats?.revenue),
     createdAt: l.createdAt,
-    lastActivity: l.deactivatedAt,
+    lastActivity: l.lastActivityAt ?? undefined,
     active: l.active,
     deletable: l.deletable,
     publishable: l.publishable,
